@@ -49,6 +49,9 @@ resolve_type :: proc(p: ^Program, type: string) -> string {
 	t := strings.trim_space(type)
 	for _ in 0 ..< 16 {
 		t = strings.trim_space(strings.trim_prefix(t, "distinct "))
+		if strings.has_prefix(t, "$") {
+			return "" // generic
+		}
 		for i in 0 ..< len(t) {
 			switch t[i] {
 			case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_', '.':

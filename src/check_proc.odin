@@ -13,8 +13,11 @@ import "core:strings"
 // Indices of variables whose memory can be reached. Memory allocated from an arena belongs to the arena's variable.
 Set :: [dynamic]int
 
-// Stands for all memory which outlives the procedure: globals, `context` and everything reached by parameters.
+// Stands for all memory which outlives the procedure and isn't reached by parameters: globals and `context`.
 OUTSIDE :: 0
+
+// How many dereferences of a parameter are distinguished.
+PARAM_DEPTH :: 3
 
 // The block of everything which outlives the procedure, the parent of `BODY_BLOCK`.
 OUTSIDE_BLOCK :: 0
@@ -26,15 +29,26 @@ Var :: struct {
 	block:             int, // the variable must not point to memory released at the end of blocks inside of this one
 	death:             int, // the block whose end releases memory of the variable
 	reach:             Set, // what pointers stored in its memory point to
+	source:            Path, // how the caller gets a pointer to this memory, no name for variables of this procedure
 	is_ref:            bool, // `&v` in `for &v in xs`, `reach` is then where the variable itself is stored
 	unknown_allocator: bool, // a dynamic array or map which may pick `context.allocator` when it grows
 	frees:             [dynamic]Free,
 }
 
 Free :: struct {
-	block: int, // the arena is released at its end
-	pos:   tokenizer.Pos, // of the `defer`
-	sure:  bool, // false when the call may release a different arena instead
+	block:    int, // the arena is released at its end
+	from:     int, // the block with the call, it's inside of `block` when `return` follows
+	pos:      tokenizer.Pos, // of the `defer` or the call
+	end:      int, // offset where the call ends
+	handle:   string, // type of the argument which was freed
+	deferred: bool,
+	sure:     bool, // false when something else may happen instead
+}
+
+// `return`, `break` and others.
+Exit :: struct {
+	block: int,
+	pos:   tokenizer.Pos,
 }
 
 Block :: struct {
@@ -43,13 +57,13 @@ Block :: struct {
 }
 
 Phase :: enum {
-	Flow, // repeated until `reach` of all variables stops growing
-	Frees, // collects `Var.frees`
+	Flow, // repeated until everything known about variables stops growing
 	Report,
 }
 
 Checker :: struct {
 	p:            ^Program,
+	procedure:    ^Procedure,
 	exported:     ^tool_format.Exported_File,
 	file:         ^ast.File,
 	lit:          ^ast.Proc_Lit,
@@ -61,31 +75,44 @@ Checker :: struct {
 	temp_ids:     map[rawptr]int, // by AST node
 	block_ids:    map[rawptr]int, // by AST node
 	result_types: []string,
+	results:      []Set, // everything returned
+	escapes:      Set, // everything stored to `OUTSIDE`
+	exits:        [dynamic]Exit,
 	block:        int, // the current one
 	deferred:     ^ast.Defer_Stmt, // the outermost one being walked
 	defer_block:  int,
-	last_call:    ^ast.Call_Expr, // the last thing `deferred` does, the only place where an arena can be released
+	tail:         []^ast.Stmt, // calls and `return` ending the current block or `deferred`, only they can release arenas
+	freeing:      map[^ast.Call_Expr]bool, // calls which release an arena
 	is_unchecked: bool, // already reported
-	diagnostics:  [dynamic]Diagnostic, // of this procedure
 }
 
-check_proc :: proc(p: ^Program, exported: ^tool_format.Exported_File, file: ^ast.File, lit: ^ast.Proc_Lit) {
+// Fills `procedure.summary` and `procedure.diagnostics`, once per pass.
+check_proc :: proc(p: ^Program, procedure: ^Procedure) {
+	if procedure.pass == p.pass {
+		return
+	}
+	procedure.pass = p.pass
+	procedure.diagnostics = make([dynamic]Diagnostic, p.allocator)
+	lit := procedure.lit
+
 	arena: virtual.Arena
 	context.allocator = virtual.arena_allocator(&arena)
 	defer virtual.arena_destroy(&arena)
 
 	checker := Checker {
-		p        = p,
-		exported = exported,
-		file     = file,
-		lit      = lit,
-		block    = BODY_BLOCK,
+		p         = p,
+		procedure = procedure,
+		exported  = procedure.exported,
+		file      = procedure.file,
+		lit       = lit,
+		block     = BODY_BLOCK,
 	}
 	c := &checker
 	append(&c.blocks, Block{parent = -1}, Block{parent = OUTSIDE_BLOCK, end = lit.body.end})
-	append(&c.vars, Var{name = "memory outside of the procedure"})
+	append(&c.vars, Var{name = "memory outside of the procedure", source = {name = OUTSIDE_NAME}})
 	add(&c.vars[OUTSIDE].reach, {OUTSIDE})
 
+	named_results: [dynamic]int
 	if results := lit.type.results; results != nil {
 		types: [dynamic]string
 		for field in results.list {
@@ -96,7 +123,10 @@ check_proc :: proc(p: ^Program, exported: ^tool_format.Exported_File, file: ^ast
 					c.var_ids[entity.offset] = len(c.vars)
 					var := Var{name = fmt.aprintf("`%s`", entity.name), type = type}
 					var.block, var.death = OUTSIDE_BLOCK, BODY_BLOCK
+					append(&named_results, len(c.vars))
 					append(&c.vars, var)
+				} else {
+					append(&named_results, OUTSIDE) // `_`
 				}
 			}
 			if len(field.names) == 0 {
@@ -104,6 +134,7 @@ check_proc :: proc(p: ^Program, exported: ^tool_format.Exported_File, file: ^ast
 			}
 		}
 		c.result_types = types[:]
+		c.results = make([]Set, len(types))
 	}
 
 	walk_body :: proc(c: ^Checker) {
@@ -120,14 +151,66 @@ check_proc :: proc(p: ^Program, exported: ^tool_format.Exported_File, file: ^ast
 			break
 		}
 	}
-	c.phase = .Frees
-	walk_body(c)
 	c.phase = .Report
 	walk_body(c)
 
-	for d in c.diagnostics {
-		append(&p.diagnostics, Diagnostic{d.kind, d.pos, strings.clone(d.text, p.allocator)})
+	summary := &procedure.summary
+	summarize_flows :: proc(c: ^Checker, dst: Path, values: Set) {
+		for value in values {
+			src := c.vars[value].source
+			if src.name != "" {
+				extend_summary(c, &c.procedure.summary.flows, Flow{dst, src})
+			}
+		}
 	}
+	for var in c.vars {
+		if var.source.name == "" {
+			continue
+		}
+		dst := var.source
+		dst.derefs += 1
+		stored := c.escapes
+		if var.source.name != OUTSIDE_NAME {
+			add(&stored, var.reach[1:]) // the first one was there from the beginning
+		}
+		summarize_flows(c, dst, stored)
+		for free in var.frees {
+			sure := free.sure && free.from == BODY_BLOCK
+			for exit in c.exits {
+				sure &&= exit.pos.offset > free.pos.offset
+			}
+			extend_summary(c, &summary.frees, Freed_Path{var.source, sure})
+		}
+	}
+	for type, i in c.result_types {
+		if !has_pointers(c.p, type) {
+			continue
+		}
+		if len(named_results) > 0 && named_results[i] != OUTSIDE {
+			add(&c.results[i], c.vars[named_results[i]].reach[:])
+		}
+		dst := Path{name = fmt.aprintf("return.%d", i, allocator = p.allocator)}
+		summarize_flows(c, dst, c.results[i])
+	}
+}
+
+extend_summary :: proc(c: ^Checker, items: ^[dynamic]$T, item: T) {
+	for old in items {
+		when T == Unverified_Path {
+			if old.path == item.path {
+				return
+			}
+		} else {
+			if old == item {
+				return
+			}
+		}
+	}
+	if items.allocator.procedure == nil {
+		items.allocator = c.p.allocator
+	}
+	append(items, item)
+	c.p.is_stale ||= c.procedure.is_used
 }
 
 report :: proc(c: ^Checker, kind: Diagnostic_Kind, pos: tokenizer.Pos, format: string, args: ..any) {
@@ -135,12 +218,33 @@ report :: proc(c: ^Checker, kind: Diagnostic_Kind, pos: tokenizer.Pos, format: s
 		return
 	}
 	text := fmt.aprintf(format, ..args)
-	for d in c.diagnostics {
+	for d in c.procedure.diagnostics {
 		if d.pos.offset == pos.offset && d.text == text {
 			return
 		}
 	}
-	append(&c.diagnostics, Diagnostic{kind, pos, text})
+	append(&c.procedure.diagnostics, Diagnostic{kind, pos, strings.clone(text, c.p.allocator)})
+}
+
+// Something isn't understood, but it matters only when `values` are local. Callers decide about their own memory.
+unverified :: proc(c: ^Checker, values: Set, pos: tokenizer.Pos, format: string, args: ..any) {
+	if c.phase != .Report {
+		return
+	}
+	text := fmt.aprintf(format, ..args)
+	if is_local(c, values) {
+		report(c, .Unverified, pos, "%s", text)
+	}
+	pass_unverified(c, values, pos, text)
+}
+
+pass_unverified :: proc(c: ^Checker, values: Set, pos: tokenizer.Pos, text: string) {
+	for value in values {
+		if path := c.vars[value].source; value != OUTSIDE && path.name != "" {
+			extend_summary(c, &c.procedure.summary.unverified,
+			               Unverified_Path{path, pos, strings.clone(text, c.p.allocator)})
+		}
+	}
 }
 
 add :: proc(set: ^Set, items: []int) -> (changed: bool) {
@@ -153,9 +257,9 @@ add :: proc(set: ^Set, items: []int) -> (changed: bool) {
 	return
 }
 
-is_local :: proc(set: Set) -> bool {
+is_local :: proc(c: ^Checker, set: Set) -> bool {
 	for item in set {
-		if item != OUTSIDE {
+		if c.vars[item].source.name == "" {
 			return true
 		}
 	}
@@ -170,6 +274,17 @@ load :: proc(c: ^Checker, places: Set) -> (values: Set) {
 	return
 }
 
+// What can be read by `path` from `values`.
+follow :: proc(c: ^Checker, values: Set, path: Path) -> (result: Set) {
+	add(&result, values[:])
+	for _ in 0 ..< path.derefs {
+		result = load(c, result)
+	}
+	for path.deep && add(&result, load(c, result)[:]) {
+	}
+	return
+}
+
 is_allocator :: proc(type: string) -> bool {
 	return type == "Allocator" || strings.has_suffix(type, ".Allocator")
 }
@@ -177,20 +292,27 @@ is_allocator :: proc(type: string) -> bool {
 // Checks that `values` can be stored to `places` and records it.
 store :: proc(c: ^Checker, places, values: Set, pos: tokenizer.Pos) {
 	for place in places {
-		check_lifetimes(c, place, c.vars[place].type, values, pos)
-		if place != OUTSIDE && add(&c.vars[place].reach, values[:]) {
+		good := check_lifetimes(c, place, c.vars[place].type, values, pos)
+		if place == OUTSIDE {
+			for value in good {
+				if value != OUTSIDE {
+					add(&c.escapes, {value})
+				}
+			}
+		} else if add(&c.vars[place].reach, values[:] if c.vars[place].source.name == "" else good[:]) {
+			// Reported values aren't added to memory of the caller, one mistake would be reported many times.
 			c.changed = true
 		}
 	}
 }
 
-// Reports `values` which may be released while memory of `holder` still exists.
-check_lifetimes :: proc(c: ^Checker, holder: int, type: string, values: Set, pos: tokenizer.Pos, returned := false) {
-	if c.phase != .Report {
-		return
-	}
+// Reports `values` which may be released while memory of `holder` still exists and returns the others.
+check_lifetimes :: proc(c: ^Checker, holder: int, type: string, values: Set, pos: tokenizer.Pos,
+                        returned := false) -> (good: Set) {
 	for value in values {
-		if value == OUTSIDE {
+		from_caller := c.vars[value].source.name != ""
+		if value == OUTSIDE || from_caller && c.vars[holder].source.name != "" && !returned {
+			add(&good, {value}) // the caller knows more, it checks the same when it uses the summary
 			continue
 		}
 		survives :: proc(c: ^Checker, holder, block: int, pos: tokenizer.Pos) -> bool {
@@ -200,12 +322,26 @@ check_lifetimes :: proc(c: ^Checker, holder: int, type: string, values: Set, pos
 					return false
 				}
 			}
-			// Unless `holder` is an arena released there too. The `defer` must precede the store, otherwise the block
-			// could be left before the `defer` is reached.
-			for free in c.vars[holder].frees {
-				if free.sure && free.block == block && free.pos.offset < pos.offset {
+			// Unless `holder` is an arena released there too and the block can't be left between the store and the
+			// place which releases the arena.
+			next_free: for free in c.vars[holder].frees {
+				if !free.sure || free.block != block || free.from != block {
+					continue
+				}
+				if free.deferred && free.pos.offset < pos.offset {
 					return false
 				}
+				for exit in c.exits {
+					// An exit inside of a loop can happen any time until the loop ends.
+					last, b := exit.pos.offset, exit.block
+					for b >= 0 && b != block {
+						last, b = c.blocks[b].end.offset, c.blocks[b].parent
+					}
+					if b == block && pos.offset < last && exit.pos.offset < free.pos.offset {
+						continue next_free
+					}
+				}
+				return false
 			}
 			return true
 		}
@@ -214,21 +350,29 @@ check_lifetimes :: proc(c: ^Checker, holder: int, type: string, values: Set, pos
 		// Allocators stay usable after their arena is released.
 		if !is_allocator(type) {
 			for free in c.vars[value].frees {
-				if survives(c, holder, free.block, pos) {
-					ends, line = "is freed by `defer`", free.pos.line
+				if !survives(c, holder, free.block, pos) {
+					continue
+				}
+				if type != "" && type == free.handle {
+					report(c, .Unverified, pos, "cannot tell whether this is the arena freed on line %d or its memory",
+					       free.pos.line)
+				} else {
+					ends, line = "is freed", free.pos.line
 					break
 				}
 			}
 		}
-		if ends == "" && survives(c, holder, c.vars[value].death, pos) {
+		if ends == "" && !from_caller && survives(c, holder, c.vars[value].death, pos) {
 			ends, line = "goes out of scope", c.blocks[c.vars[value].death].end.line
 		}
 		if ends == "" {
+			add(&good, {value})
 			continue
 		}
 		subject := "the returned value" if returned else c.vars[holder].name
 		report(c, .Error, pos, "%s may point to %s, which %s on line %d", subject, c.vars[value].name, ends, line)
 	}
+	return
 }
 
 source_text :: proc(file: ^ast.File, node: ^ast.Node) -> string {
@@ -253,8 +397,7 @@ entity_type :: proc(c: ^Checker, entity: ^tool_format.Entity) -> string {
 	if entity == nil || entity.type < 0 {
 		return ""
 	}
-	type := c.p.semantics.types[entity.type]
-	return "" if strings.contains_rune(type, '$') else type
+	return c.p.semantics.types[entity.type]
 }
 
 // The variable of the declaration at `offset`, created in the current block when it's new.
@@ -275,7 +418,23 @@ declare :: proc(c: ^Checker, entity: ^tool_format.Entity) -> int {
 	if entity.kind == .Parameter {
 		var.block, var.death = BODY_BLOCK, BODY_BLOCK
 		if has_pointers(c.p, type) {
-			add(&var.reach, {OUTSIDE})
+			for depth in 0 ..< PARAM_DEPTH {
+				id := len(c.vars)
+				memory := Var {
+					name   = fmt.aprintf("memory reached by %s", var.name),
+					block  = OUTSIDE_BLOCK,
+					death  = OUTSIDE_BLOCK,
+					source = {entity.name, depth, depth == PARAM_DEPTH - 1},
+				}
+				if depth == 0 {
+					add(&var.reach, {id})
+					if t := resolve_type(c.p, type); strings.has_prefix(t, "^") {
+						memory.type = t[1:]
+					}
+				}
+				add(&memory.reach, {id if memory.source.deep else id + 1})
+				append(&c.vars, memory)
+			}
 		}
 	}
 	c.var_ids[entity.offset] = len(c.vars)
@@ -464,9 +623,9 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 				is_direct ||= strings.trim_space(field[:max(strings.index_byte(field, ':'), 0)]) == n.field.name
 			}
 		}
-		if !is_direct && is_local(place) {
+		if !is_direct {
 			// The field may be reached through another pointer.
-			report(c, .Unverified, n.field.pos, "cannot tell where the field `%s` is stored", n.field.name)
+			unverified(c, place, n.field.pos, "cannot tell where the field `%s` is stored", n.field.name)
 		}
 		return
 
@@ -490,8 +649,8 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 			return place_of(c, base)
 		}
 		place = eval(c, base)
-		if element_type(c.p, t) == "" && is_local(place) {
-			report(c, .Unverified, base.pos, "the type of the indexed expression is not known")
+		if element_type(c.p, t) == "" {
+			unverified(c, place, base.pos, "the type of the indexed expression is not known")
 		}
 		return
 	}
@@ -512,9 +671,42 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		values = nil
 	}
 
+	// Checks that a value read from `place` doesn't point to an arena which is already released.
+	check_freed :: proc(c: ^Checker, e: ^ast.Expr, type: string, place, values: Set) {
+		if c.phase != .Report || is_allocator(type) || type != "" && !has_pointers(c.p, type) {
+			return
+		}
+		for var, id in c.vars {
+			for free in var.frees {
+				is_after := false
+				if c.deferred != nil && c.deferred.pos.offset < free.pos.offset {
+					for b := free.from; b >= free.block; b = c.blocks[b].parent {
+						is_after ||= b == c.defer_block
+					}
+				} else if e.pos.offset > free.end {
+					is_after = c.deferred == nil && !free.deferred && c.block == free.from ||
+					           c.deferred != nil && c.deferred.pos.offset == free.pos.offset
+				}
+				if !is_after || slice.contains(place[:], id) { // reading from released memory was already reported
+					continue
+				}
+				if slice.contains(values[:], id) && type != "" && type == free.handle {
+					report(c, .Unverified, e.pos,
+					       "cannot tell whether `%s` is the arena freed on line %d or its memory", source_text(c.file, e), free.pos.line)
+				} else if slice.contains(values[:], id) {
+					report(c, .Error, e.pos, "`%s` may point to %s, which is already freed on line %d",
+					       source_text(c.file, e), var.name, free.pos.line)
+				} else if var.source.name != "" {
+					unverified(c, values, e.pos, "`%s` is used after %s is freed on line %d",
+					           source_text(c.file, e), var.name, free.pos.line)
+				}
+			}
+		}
+	}
+
 	check_cast :: proc(c: ^Checker, type: string, values: Set, pos: tokenizer.Pos) {
-		if is_local(values) && !has_pointers(c.p, type) {
-			report(c, .Unverified, pos, "a pointer is hidden by the conversion to `%s`", type)
+		if !has_pointers(c.p, type) {
+			unverified(c, values, pos, "a pointer is hidden by the conversion to `%s`", type)
 		}
 	}
 
@@ -522,27 +714,23 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 	case ^ast.Ident:
 		entity := find_entity(c, n.pos.offset)
 		if entity == nil || entity.kind == .Variable || entity.kind == .Parameter || entity.kind == .Field {
-			values = load(c, place_of(c, e))
-		}
-		if c.deferred != nil && entity != nil && !is_allocator(entity_type(c, entity)) {
-			for value in values {
-				for free in c.vars[value].frees {
-					if free.block == c.defer_block && c.deferred.pos.offset < free.pos.offset {
-						report(c, .Error, n.pos, "`%s` may point to %s, which is already freed by `defer` on line %d",
-						       n.name, c.vars[value].name, free.pos.line)
-					}
-				}
-			}
+			place := place_of(c, e)
+			values = load(c, place)
+			check_freed(c, e, type, place, values)
 		}
 
 	case ^ast.Selector_Expr:
 		entity := find_entity(c, n.field.pos.offset)
 		if entity == nil || entity.kind == .Variable || entity.kind == .Field {
-			values = load(c, place_of(c, e))
+			place := place_of(c, e)
+			values = load(c, place)
+			check_freed(c, e, type, place, values)
 		}
 
 	case ^ast.Implicit, ^ast.Index_Expr, ^ast.Matrix_Index_Expr, ^ast.Deref_Expr:
-		values = load(c, place_of(c, e))
+		place := place_of(c, e)
+		values = load(c, place)
+		check_freed(c, e, type, place, values)
 
 	case ^ast.Paren_Expr:
 		values = eval(c, n.expr, expected)
@@ -570,8 +758,8 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 			values = eval(c, n.expr)
 			if strings.has_prefix(t, "^") && !is_inline_array(resolve_type(c.p, t[1:])) {
 				values = load(c, values)
-			} else if t == "" && is_local(values) {
-				report(c, .Unverified, n.expr.pos, "the type of the sliced expression is not known")
+			} else if t == "" {
+				unverified(c, values, n.expr.pos, "the type of the sliced expression is not known")
 			}
 		}
 
@@ -597,9 +785,7 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		if strings.has_prefix(resolved, "[]") {
 			values = temporary(c, n, values)
 		} else if is_growing(c.p, t) {
-			if is_local(values) {
-				report(c, .Unverified, n.pos, "the literal allocates from `context.allocator`")
-			}
+			unverified(c, values, n.pos, "the literal allocates from `context.allocator`")
 			add(&values, {OUTSIDE})
 		} else if t == "" {
 			report(c, .Unverified, n.pos, "the type of the literal is not known")
@@ -656,9 +842,7 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		for arg in n.call.args {
 			add(&values, eval(c, arg)[:])
 		}
-		if is_local(values) {
-			report(c, .Unverified, n.pos, "calls with `->` are not supported")
-		}
+		unverified(c, values, n.pos, "calls with `->` are not supported")
 		values = nil
 		add(&values, {OUTSIDE})
 
@@ -704,10 +888,12 @@ eval_multi :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> []Set {
 			return nil
 		}
 		last := len(results) - 1
+		add_exit(c, e.pos)
 		if returns && len(c.result_types) > 0 {
 			type := c.result_types[len(c.result_types) - 1]
 			if has_pointers(c.p, type) {
-				check_lifetimes(c, OUTSIDE, type, results[last], e.pos, returned = true)
+				good := check_lifetimes(c, OUTSIDE, type, results[last], e.pos, returned = true)
+				add(&c.results[len(c.results) - 1], good[:])
 			}
 		}
 		// `x.(T) or_return` and `m[k] or_return` have only one set.
@@ -727,6 +913,16 @@ eval_multi :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> []Set {
 	return results
 }
 
+add_exit :: proc(c: ^Checker, pos: tokenizer.Pos) {
+	for exit in c.exits {
+		if exit.pos.offset == pos.offset {
+			return
+		}
+	}
+	append(&c.exits, Exit{c.block, pos})
+	c.changed = true
+}
+
 eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 	callee := ast.unparen_expr(call.expr)
 	entity: ^tool_format.Entity
@@ -739,6 +935,15 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		entity = find_entity(c, n.field.pos.offset)
 	}
 	callee_text := source_text(c.file, callee)
+	if entity != nil && entity.kind == .Procedure {
+		ident := callee
+		if selector, ok := callee.derived_expr.(^ast.Selector_Expr); ok {
+			ident = selector.field
+		}
+		if len(tool_format.find_idents(c.exported.uses, ident.pos.offset)) > 1 {
+			entity = nil // instantiations of this procedure call different ones
+		}
+	}
 
 	callee_type := ""
 	if entity != nil && entity.type >= 0 {
@@ -763,8 +968,8 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 				add(&result, values[:])
 			}
 		case:
-			if entity.pkg == "intrinsics" && is_local(values) {
-				report(c, .Unverified, call.pos, "intrinsic `%s` is not supported", entity.name)
+			if entity.pkg == "intrinsics" {
+				unverified(c, values, call.pos, "intrinsic `%s` is not supported", entity.name)
 			}
 		}
 		return
@@ -897,7 +1102,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 
 	key := ""
 	if entity != nil && entity.kind == .Procedure && entity.file >= 0 {
-		key = strings.concatenate({entity.pkg, ".", entity.name})
+		key = strings.concatenate({entity.pkg, ".", entity.name}) if entity.pkg != "" else entity.name
 		directory, _ := strings.replace_all(filepath.dir(c.p.semantics.files[entity.file]), "\\", "/")
 		root, _ := strings.replace_all(c.p.odin_root, "\\", "/")
 		for collection in ([]string{"base", "core", "vendor"}) {
@@ -912,14 +1117,19 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		report(c, .Unverified, call.pos, "the declaration of `%s` was not found, its annotation is ignored", key)
 		annotated = false
 	}
+	callee_procedure, inferred := c.p.procs[lit]
+	inferred &&= !annotated
+	if inferred {
+		check_proc(c.p, callee_procedure)
+		callee_procedure.is_used = true
+		annotation = callee_procedure.summary
+	}
 
-	if !annotated {
-		if is_local(everything) {
-			if key != "" {
-				report(c, .Unverified, call.pos, "`%s` has no annotation", key)
-			} else {
-				report(c, .Unverified, call.pos, "it's not known which procedure `%s` calls", callee_text)
-			}
+	if !annotated && !inferred {
+		if key != "" {
+			unverified(c, everything, call.pos, "`%s` has no annotation", key)
+		} else {
+			unverified(c, everything, call.pos, "it's not known which procedure `%s` calls", callee_text)
 		}
 		for &result in results {
 			add(&result, {OUTSIDE})
@@ -961,17 +1171,14 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 				continue
 			}
 			values: Set
-			if flow.src.name == "{}" {
-				// no pointers
-			} else if strings.has_prefix(flow.src.name, "context.") {
+			if flow.src.name == NO_POINTERS {
+				// nothing
+			} else if flow.src.name == OUTSIDE_NAME || strings.has_prefix(flow.src.name, "context.") {
 				add(&values, {OUTSIDE})
 			} else if param := find_param(params[:], flow.src.name); param != nil {
-				add(&values, param.values[:])
+				values = follow(c, param.values, flow.src)
 			} else {
 				report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, flow.src.name)
-			}
-			for _ in 0 ..< flow.src.derefs {
-				values = load(c, values)
 			}
 
 			result_index, is_result := 0, flow.dst.name == "return"
@@ -991,51 +1198,108 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 					continue
 				}
 				places = results[result_index]
+			} else if flow.dst.name == OUTSIDE_NAME && stores {
+				add(&places, {OUTSIDE})
 			} else if param := find_param(params[:], flow.dst.name); param != nil && stores {
 				places = param.values
-				if flow.dst.derefs == 2 && is_local(values) && !has_known_allocator(c, param.arg) {
-					report(c, .Unverified, call.pos, "the allocator used by `%s` is not known",
-					       source_text(c.file, param.arg))
+				if flow.dst.derefs == 2 && param.arg != nil && !has_known_allocator(c, param.arg) &&
+				   (param.type == "" || is_growing(c.p, strings.trim_prefix(param.type, "^"))) {
+					unverified(c, values, call.pos, "the allocator used by `%s` is not known",
+					           source_text(c.file, param.arg))
 				}
 			} else {
 				report(c, .Unverified, call.pos, "annotation of `%s` has wrong destination `%s`", key, flow.dst.name)
 				continue
 			}
-			for _ in 1 ..< flow.dst.derefs {
-				places = load(c, places)
-			}
+			dst := flow.dst
+			dst.derefs -= 1
+			places = follow(c, places, dst)
 			store(c, places, values, call.pos)
 		}
 	}
 
-	if is_local(everything) {
+	if annotated {
 		for result, i in declared {
 			if !result.mentioned && has_pointers(c.p, result.type) {
-				report(c, .Unverified, call.pos, "annotation of `%s` doesn't say where result %d points to", key, i)
+				unverified(c, everything, call.pos, "annotation of `%s` doesn't say where result %d points to", key, i)
 			}
 		}
 	}
 
-	for name in annotation.frees {
-		param := find_param(params[:], name)
-		if param == nil {
-			report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, name)
-			continue
-		}
-		if c.last_call != call {
-			report(c, .Unverified, call.pos, "arenas can be freed only by the last call of a `defer`")
-			continue
-		}
-		if slice.contains(param.values[:], OUTSIDE) || len(param.values) == 0 {
-			report(c, .Unverified, call.pos, "the freed arena is not a local variable")
-		}
-		if c.phase != .Frees {
-			continue
-		}
-		for id in param.values {
-			if id != OUTSIDE {
-				append(&c.vars[id].frees, Free{c.defer_block, c.deferred.pos, len(param.values) == 1})
+	for item in annotation.unverified {
+		values: Set
+		for value in follow(c, find_param(params[:], item.path.name).values, item.path) {
+			// The slice made for variadic arguments is assumed not to be kept.
+			if id, found := c.temp_ids[call]; found && id == value {
+				add(&values, c.vars[id].reach[:])
+			} else {
+				add(&values, {value})
 			}
+		}
+		if is_local(c, values) {
+			report(c, .Unverified, call.pos, "`%s` could not be verified, %s(%d): %s", key,
+			       filepath.base(item.pos.file), item.pos.line, item.text)
+		}
+		pass_unverified(c, values, item.pos, item.text)
+	}
+
+	for freed in annotation.frees {
+		param := find_param(params[:], freed.path.name)
+		if param == nil {
+			report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, freed.path.name)
+			continue
+		}
+		if call not_in c.freeing {
+			c.freeing[call] = true
+			c.changed = true
+		}
+		values := follow(c, param.values, freed.path)
+		if slice.contains(values[:], OUTSIDE) || len(values) == 0 {
+			report(c, .Unverified, call.pos, "the freed arena is neither a local variable nor a parameter")
+		}
+
+		is_last, returns := false, false
+		for stmt in c.tail {
+			if expr, ok := stmt.derived_stmt.(^ast.Expr_Stmt); ok {
+				tail_call := ast.unparen_expr(expr.expr).derived_expr.(^ast.Call_Expr)
+				is_last = tail_call == call || is_last && tail_call in c.freeing
+			} else {
+				returns = true
+			}
+		}
+		if !is_last {
+			unverified(c, values, call.pos, "arenas can be freed only at the end of a block or `defer`")
+			continue
+		}
+		free := Free {
+			block  = BODY_BLOCK if returns else c.block,
+			from   = c.block,
+			pos    = call.pos,
+			end    = call.end.offset,
+			handle = type_of(c, param.arg) if freed.path.derefs == 0 else "",
+			sure   = freed.sure && len(values) == 1,
+		}
+		if c.deferred != nil {
+			free.block, free.from, free.pos, free.deferred = c.defer_block, c.defer_block, c.deferred.pos, true
+		}
+		next_value: for id in values {
+			if id == OUTSIDE {
+				continue
+			}
+			if c.vars[id].source.name != "" && free.block != BODY_BLOCK {
+				memory: Set
+				add(&memory, {id})
+				unverified(c, memory, call.pos, "%s is freed before the end of the procedure", c.vars[id].name)
+			}
+			for &old in c.vars[id].frees {
+				if old.end == free.end {
+					c.changed ||= old.sure && !free.sure
+					old.sure &&= free.sure
+					continue next_value
+				}
+			}
+			append(&c.vars[id].frees, free)
+			c.changed = true
 		}
 	}
 	return
@@ -1049,7 +1313,14 @@ has_known_allocator :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 	}
 	ident := inner.derived_expr.(^ast.Ident) or_return
 	entity := find_entity(c, ident.pos.offset)
-	if entity == nil || !is_growing(c.p, entity_type(c, entity)) {
+	if entity == nil {
+		return false
+	}
+	type := entity_type(c, entity)
+	if entity.kind == .Parameter && is_growing(c.p, strings.trim_prefix(type, "^")) {
+		return true // checked by the caller
+	}
+	if !is_growing(c.p, type) {
 		return false
 	}
 	var := c.vars[declare(c, entity)]
@@ -1057,9 +1328,33 @@ has_known_allocator :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
 }
 
 walk_stmts :: proc(c: ^Checker, stmts: []^ast.Stmt) {
+	previous := c.tail
+	if c.deferred == nil {
+		c.tail = find_tail(stmts)
+	}
 	for stmt in stmts {
 		walk_stmt(c, stmt)
 	}
+	c.tail = previous
+}
+
+// The longest suffix made of calls and optionally the final `return`.
+find_tail :: proc(stmts: []^ast.Stmt) -> []^ast.Stmt {
+	start := len(stmts)
+	#reverse for stmt, i in stmts {
+		#partial switch n in stmt.derived_stmt {
+		case ^ast.Return_Stmt:
+			start = i
+			continue
+		case ^ast.Expr_Stmt:
+			if _, is_call := ast.unparen_expr(n.expr).derived_expr.(^ast.Call_Expr); is_call {
+				start = i
+				continue
+			}
+		}
+		break
+	}
+	return stmts[start:]
 }
 
 walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
@@ -1101,7 +1396,10 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 	}
 
 	#partial switch n in stmt.derived_stmt {
-	case ^ast.Empty_Stmt, ^ast.Branch_Stmt, ^ast.Using_Stmt, ^ast.Import_Decl, ^ast.Foreign_Block_Decl,
+	case ^ast.Branch_Stmt:
+		add_exit(c, n.pos)
+
+	case ^ast.Empty_Stmt, ^ast.Using_Stmt, ^ast.Import_Decl, ^ast.Foreign_Block_Decl,
 	     ^ast.Foreign_Import_Decl:
 
 	case ^ast.Expr_Stmt:
@@ -1153,9 +1451,9 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 			if index, ok := lhs.derived_expr.(^ast.Index_Expr); ok {
 				if strings.has_prefix(resolve_type(c.p, type_of(c, index.expr)), "map[") {
 					add(&values[i], eval(c, index.index)[:])
-					if is_local(values[i]) && !has_known_allocator(c, index.expr) {
-						report(c, .Unverified, n.pos, "the allocator used by `%s` is not known",
-						       source_text(c.file, index.expr))
+					if !has_known_allocator(c, index.expr) {
+						unverified(c, values[i], n.pos, "the allocator used by `%s` is not known",
+						           source_text(c.file, index.expr))
 					}
 					store(c, place_of(c, lhs), values[i], lhs.pos)
 					continue
@@ -1167,8 +1465,8 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 				selector := root.derived_expr.(^ast.Selector_Expr) or_break
 				root = selector.expr
 			}
-			if _, is_context := root.derived_expr.(^ast.Implicit); is_context && is_local(values[i]) {
-				report(c, .Unverified, lhs.pos, "changes of `context` are not supported")
+			if _, is_context := root.derived_expr.(^ast.Implicit); is_context {
+				unverified(c, values[i], lhs.pos, "changes of `context` are not supported")
 				continue
 			}
 			assign(c, place, types[i], values[i], value, lhs.pos)
@@ -1189,13 +1487,16 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 				continue
 			}
 			if block, ok := branch.derived_stmt.(^ast.Block_Stmt); ok {
-				walk_stmts(c, block.stmts)
+				for inner in block.stmts {
+					walk_stmt(c, inner)
+				}
 			} else {
 				walk_stmt(c, branch)
 			}
 		}
 
 	case ^ast.Return_Stmt:
+		add_exit(c, n.pos)
 		values := eval_list(c, n.results, c.result_types)
 		if len(n.results) == 0 {
 			return // named results are checked when they are assigned
@@ -1203,7 +1504,8 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		for value, i in values {
 			if has_pointers(c.p, c.result_types[i]) {
 				pos := n.results[i].pos if len(n.results) == len(values) else n.pos
-				check_lifetimes(c, OUTSIDE, c.result_types[i], value, pos, returned = true)
+				good := check_lifetimes(c, OUTSIDE, c.result_types[i], value, pos, returned = true)
+				add(&c.results[i], good[:])
 			}
 		}
 
@@ -1214,16 +1516,15 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		}
 		c.deferred = n
 		c.defer_block = c.block
-		last := n.stmt
-		if block, ok := last.derived_stmt.(^ast.Block_Stmt); ok && len(block.stmts) > 0 {
-			last = block.stmts[len(block.stmts) - 1]
+		previous := c.tail
+		stmts := []^ast.Stmt{n.stmt}
+		if block, ok := n.stmt.derived_stmt.(^ast.Block_Stmt); ok {
+			stmts = block.stmts
 		}
-		if expr, ok := last.derived_stmt.(^ast.Expr_Stmt); ok {
-			c.last_call, _ = ast.unparen_expr(expr.expr).derived_expr.(^ast.Call_Expr)
-		}
+		c.tail = find_tail(stmts)
 		walk_stmt(c, n.stmt)
 		c.deferred = nil
-		c.last_call = nil
+		c.tail = previous
 
 	case ^ast.For_Stmt:
 		previous := enter_block(c, n)
@@ -1268,8 +1569,8 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 				places = place_of(c, expr)
 			} else {
 				places = eval(c, expr)
-				if t == "" && is_local(places) {
-					report(c, .Unverified, expr.pos, "the type of the iterated expression is not known")
+				if t == "" {
+					unverified(c, places, expr.pos, "the type of the iterated expression is not known")
 				}
 			}
 		}
