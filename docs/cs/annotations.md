@@ -12,7 +12,7 @@ Na každém řádku je jedna procedura, `#` začíná komentář:
 ```
 core:strings.clone        return <- allocator
 core:strings.split        return <- allocator, return^ <- s
-base:runtime.append_elem  array^^ <- arg
+base:runtime.append_elem  array^^ <- arg, grow array^
 base:runtime.mem_free_all free allocator
 core:fmt.println
 app.make_node             return <- allocator, return^ <- name
@@ -22,7 +22,9 @@ app.register              {outside}^ <- node
 - Jméno má tvar `kolekce:cesta.procedura` pro `base`, `core` a `vendor`, pro vše ostatní `balíček.procedura`. Členy
   skupiny procedur se anotují zvlášť.
 - `cíl <- zdroj` říká, že cíl může obsahovat ukazatele ze zdroje. Obojí jsou jména parametrů nebo výsledků. `{outside}`
-  je paměť, na kterou nevedou parametry: globální proměnné a `context`. Jako zdroj jde použít i `context.allocator`.
+  je paměť, na kterou nevedou parametry: globální proměnné.
+- `context` je také parametr: `return <- context.temp_allocator`, `free context.allocator`. Cílem být nemůže, protože
+  změny provedené volanou procedurou volající nevidí.
 - Každý výsledek je samostatný. `return.0` je první, `return.1` druhý a tak dále, `return` je zkratka pro `return.0`.
   Čárky oddělují toky, ne výsledky.
 - Každá `^` je jedna dereference. `array^^` jsou prvky dynamického pole předaného ukazatelem, `s^` jsou prvky slice.
@@ -34,9 +36,14 @@ app.register              {outside}^ <- node
   volání hlásí jako neověřené.
 - `free parametr` říká, že procedura uvolní arénu, na kterou parametr vede. I tady jde použít dereference:
   `free state^.allocator`.
+- `grow cesta` říká, že dynamické pole nebo mapa na dané cestě alokuje z `context.allocator`, pokud ještě alokátor nemá:
+  `grow array^`, `grow b^.buf`.
+- `guard cesta` říká, že paměť alokovaná z alokátoru po volání se uvolní na konci bloku volajícího. Cesta je buď
+  `context.temp_allocator`, nebo `return`, když je alokátor výsledkem.
 - Samotné jméno říká, že si procedura žádné ukazatele neponechá. Stačí, jen když je její výsledky nemohou obsahovat.
 
-Volání bez anotace se hlásí jako neověřené jen tehdy, když dostane ukazatel do lokální paměti.
+Volání bez anotace se hlásí jako neověřené jen tehdy, když dostane ukazatel do lokální paměti. Počítá se i `context`,
+pokud ho volací konvence předává, tedy ne u `proc "contextless"` a `proc "c"`.
 
 ## Ukazatele na pole
 
