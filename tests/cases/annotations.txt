@@ -1,0 +1,7 @@
+cases.make_node   return <- allocator, return^ <- name
+cases.link        a^ <- b
+cases.wrong_name  return <- nothing
+results.unnamed    return <- allocator, return.1 <- text
+results.forgotten  node <- allocator
+results.empty      node <- allocator, nothing <- {}, free <- text
+results.too_many   return.0 <- allocator, return.2 <- text

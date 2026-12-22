@@ -1,0 +1,118 @@
+# Flows of pointers through procedures of Odin's base and core collections.
+# See docs/en/annotations.md for the format.
+
+# base:runtime
+base:runtime.new                          return <- allocator
+base:runtime.new_clone                    return <- allocator, return^ <- data
+base:runtime.make_aligned                 return <- allocator
+base:runtime.make_slice                   return <- allocator
+base:runtime.make_dynamic_array           return <- allocator
+base:runtime.make_dynamic_array_len       return <- allocator
+base:runtime.make_dynamic_array_len_cap   return <- allocator
+base:runtime.make_map                     return <- allocator
+base:runtime.make_map_cap                 return <- allocator
+base:runtime.make_multi_pointer           return <- allocator
+base:runtime.append_elem                  array^^ <- arg
+base:runtime.append_elems                 array^^ <- args^
+base:runtime.append_elem_string
+base:runtime.append_string
+base:runtime.append_nothing_dynamic_array
+base:runtime.inject_at_elem               array^^ <- arg
+base:runtime.inject_at_elems              array^^ <- args^
+base:runtime.inject_at_elem_string
+base:runtime.assign_at_elem               array^^ <- arg
+base:runtime.assign_at_elems              array^^ <- args^
+base:runtime.assign_at_elem_string
+base:runtime.append_fixed_capacity_elem   array^ <- arg
+base:runtime.append_fixed_capacity_elems  array^ <- args^
+base:runtime.append_fixed_capacity_string
+base:runtime.pop_dynamic_array            return <- array^^
+base:runtime.pop_safe_dynamic_array       return <- array^^
+base:runtime.pop_front_dynamic_array      return <- array^^
+base:runtime.pop_front_safe_dynamic_array return <- array^^
+base:runtime.unordered_remove_dynamic_array
+base:runtime.ordered_remove_dynamic_array
+base:runtime.remove_range_dynamic_array
+base:runtime.clear_dynamic_array
+base:runtime.clear_map
+base:runtime.reserve_dynamic_array
+base:runtime.reserve_map
+base:runtime.resize_dynamic_array
+base:runtime.shrink_dynamic_array
+base:runtime.copy_slice                   dst^ <- src^
+base:runtime.copy_from_string
+base:runtime.mem_free
+base:runtime.mem_free_all                 free allocator
+base:runtime.delete_string
+base:runtime.delete_cstring
+base:runtime.delete_dynamic_array
+base:runtime.delete_slice
+base:runtime.delete_map
+base:runtime.delete_key                   deleted_key <- m^^, deleted_value <- m^^
+base:runtime.arena_allocator              return <- arena
+base:runtime.arena_init                   arena^ <- backing_allocator
+base:runtime.arena_free_all               free arena
+base:runtime.arena_destroy                free arena
+
+# core:mem
+core:mem.arena_allocator                  return <- arena
+core:mem.arena_init                       a^ <- data
+core:mem.arena_free_all                   free a
+core:mem.dynamic_arena_allocator          return <- a
+core:mem.dynamic_arena_init               arena^ <- block_allocator, arena^ <- array_allocator
+core:mem.dynamic_arena_free_all           free a
+core:mem.dynamic_arena_destroy            free a
+
+# core:mem/virtual
+core:mem/virtual.arena_allocator          return <- arena
+core:mem/virtual.arena_init_growing
+core:mem/virtual.arena_init_static
+core:mem/virtual.arena_init_buffer        arena^ <- buffer
+core:mem/virtual.arena_free_all           free arena
+core:mem/virtual.arena_destroy            free arena
+
+# core:strings
+core:strings.clone                        return <- allocator
+core:strings.clone_from_bytes             return <- allocator
+core:strings.clone_from_cstring           return <- allocator
+core:strings.clone_to_cstring             return <- allocator
+core:strings.concatenate                  return <- allocator
+core:strings.join                         return <- allocator
+core:strings.split                        return <- allocator, return^ <- s
+core:strings.replace                      return <- allocator, return <- s
+core:strings.replace_all                  return <- allocator, return <- s
+core:strings.to_lower                     return <- allocator
+core:strings.to_upper                     return <- allocator
+core:strings.trim                         return <- s
+core:strings.trim_space                   return <- s
+core:strings.contains
+core:strings.has_prefix
+core:strings.has_suffix
+core:strings.index
+core:strings.builder_make_none            return <- allocator
+core:strings.builder_make_len             return <- allocator
+core:strings.builder_make_len_cap         return <- allocator
+core:strings.to_string                    return <- b
+core:strings.write_byte
+core:strings.write_bytes
+core:strings.write_int
+core:strings.write_rune
+core:strings.write_string
+
+# core:fmt
+core:fmt.aprint                           return <- allocator
+core:fmt.aprintf                          return <- allocator
+core:fmt.aprintfln                        return <- allocator
+core:fmt.aprintln                         return <- allocator
+core:fmt.tprint                           return <- context.temp_allocator
+core:fmt.tprintf                          return <- context.temp_allocator
+core:fmt.tprintfln                        return <- context.temp_allocator
+core:fmt.tprintln                         return <- context.temp_allocator
+core:fmt.print
+core:fmt.printf
+core:fmt.printfln
+core:fmt.println
+core:fmt.eprint
+core:fmt.eprintf
+core:fmt.eprintfln
+core:fmt.eprintln
