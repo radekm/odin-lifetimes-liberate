@@ -7,11 +7,27 @@ import "core:strings"
 NO_POINTERS :: "{}"
 OUTSIDE_NAME :: "{outside}" // memory not reached by parameters: globals and `context`
 
-// `name^^` has `derefs` = 2.
-Path :: struct {
-	name:   string,
-	derefs: int,
-	deep:   bool, // inferred only, any number of further dereferences
+// A name of a parameter or result followed by any number of
+//   `^`      dereference
+//   `.field` field of a structure
+//   `*`      any number of dereferences and fields, inferred only
+// `&` at the beginning takes the address, `&p^.field` is a pointer to the field.
+Path :: distinct string
+
+split_path :: proc(path: Path) -> (name: string, operations: string, is_address: bool) {
+	s := string(path)
+	if strings.has_prefix(s, "&") {
+		s, is_address = s[1:], true
+	}
+	start := 0
+	if strings.has_prefix(s, "return.") && len(s) > 7 && '0' <= s[7] && s[7] <= '9' {
+		start = 7 // the number belongs to the name
+	}
+	end := strings.index_any(s[start:], "^.*")
+	if end < 0 {
+		return s, "", is_address
+	}
+	return s[:start + end], s[start + end:], is_address
 }
 
 Flow :: struct {
@@ -42,9 +58,9 @@ Annotation :: struct {
 // Later files override earlier ones.
 parse_annotations :: proc(annotations: ^map[string]Annotation, file_name, text: string) -> (ok: bool) {
 	parse_path :: proc(s: string) -> (path: Path, ok: bool) {
-		path.name = strings.trim_right(strings.trim_space(s), "^")
-		path.derefs = len(strings.trim_space(s)) - len(path.name)
-		return path, path.name != "" && !strings.contains_any(path.name, " \t^<")
+		path = Path(strings.trim_space(s))
+		name, _, _ := split_path(path)
+		return path, name != "" && !strings.contains_any(string(path), " \t<*")
 	}
 
 	ok = true

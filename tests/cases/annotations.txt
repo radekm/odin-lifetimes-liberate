@@ -2,7 +2,8 @@ cases.make_node   return <- allocator, return^ <- name
 cases.link        a^ <- b
 cases.wrong_name  return <- nothing
 calls.register     {outside}^ <- n
-frees.release      free state^
+fields.annotated   out^.right <- value
+frees.release      free state^.allocator
 results.unnamed    return <- allocator, return.1 <- text
 results.forgotten  node <- allocator
 results.empty      node <- allocator, nothing <- {}, free <- text
