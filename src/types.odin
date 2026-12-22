@@ -55,7 +55,7 @@ resolve_type :: proc(p: ^Program, type: string) -> string {
 		}
 		if i := strings.index_byte(t, '('); i > 0 && strings.has_suffix(t, ")") {
 			// An instantiation such as `list.Node($T=int)`.
-			if definition := p.types[t[strings.last_index_byte(t[:i], '.') + 1:]]; definition != "" {
+			if definition := p.pkg.types[t[strings.last_index_byte(t[:i], '.') + 1:]]; definition != "" {
 				t = definition
 				continue
 			}
@@ -70,7 +70,7 @@ resolve_type :: proc(p: ^Program, type: string) -> string {
 		if i := strings.last_index_byte(t, '.'); i >= 0 {
 			t = t[i + 1:]
 		}
-		definition := p.types[t]
+		definition := p.pkg.types[t]
 		if definition == "" || definition == t {
 			return t
 		}
@@ -148,8 +148,8 @@ using_fields :: proc(p: ^Program, type: string) -> []Struct_Field {
 		name = name[:i]
 	}
 	name = name[strings.last_index_byte(name, '.') + 1:]
-	entity := p.type_decls[name]
-	if entity == nil || entity.file < 0 || p.types[name] == "" {
+	entity := p.pkg.type_decls[name]
+	if entity == nil || entity.file < 0 || p.pkg.types[name] == "" {
 		return nil
 	}
 	file := load_file(p, p.semantics.files[entity.file])

@@ -69,6 +69,7 @@ Annotation :: struct {
 	guards:     [dynamic]Path, // new memory from them is released at the end of the caller's block, never inferred
 	aliases:    [dynamic]Guarded_Alias, // inferred only
 	unverified: [dynamic]Unverified_Path, // inferred only
+	problem:    Unverified_Path, // inside of a dependency, doesn't depend on `path`, inferred only
 }
 
 // Later files override earlier ones.
