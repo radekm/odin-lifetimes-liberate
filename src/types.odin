@@ -1,5 +1,6 @@
 package liberate
 
+import "core:odin/ast"
 import "core:strings"
 
 // Types are handled as text, the way `-export-semantics` writes them. An empty string is an unknown type.
@@ -52,6 +53,13 @@ resolve_type :: proc(p: ^Program, type: string) -> string {
 		if strings.has_prefix(t, "$") {
 			return "" // generic
 		}
+		if i := strings.index_byte(t, '('); i > 0 && strings.has_suffix(t, ")") {
+			// An instantiation such as `list.Node($T=int)`.
+			if definition := p.types[t[strings.last_index_byte(t[:i], '.') + 1:]]; definition != "" {
+				t = definition
+				continue
+			}
+		}
 		for i in 0 ..< len(t) {
 			switch t[i] {
 			case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_', '.':
@@ -90,13 +98,17 @@ has_pointers :: proc(p: ^Program, type: string, depth := 0) -> bool {
 			return false
 		}
 	}
-	if strings.has_prefix(t, "struct {") || strings.has_prefix(t, "union {") {
-		for part in split_list(t[strings.index_byte(t, '{') + 1:len(t) - 1]) {
-			part_type := part
-			if t[0] == 's' {
-				part_type = part[strings.index_byte(part, ':') + 1:]
+	if fields, _, ok := struct_fields(p, t); ok {
+		for field in fields {
+			if has_pointers(p, field.type, depth + 1) {
+				return true
 			}
-			if has_pointers(p, part_type, depth + 1) {
+		}
+		return false
+	}
+	if strings.has_prefix(t, "union {") {
+		for variant in split_list(t[len("union {"):len(t) - 1]) {
+			if has_pointers(p, variant, depth + 1) {
 				return true
 			}
 		}
@@ -106,6 +118,96 @@ has_pointers :: proc(p: ^Program, type: string, depth := 0) -> bool {
 		return has_pointers(p, after_brackets(t), depth + 1)
 	}
 	return true
+}
+
+Struct_Field :: struct {
+	name: string,
+	type: string,
+}
+
+// `ok` is false when `type` isn't a structure or its definition isn't known.
+struct_fields :: proc(p: ^Program, type: string) -> (fields: []Struct_Field, is_raw_union: bool, ok: bool) {
+	t := resolve_type(p, type)
+	open := strings.index_byte(t, '{')
+	if open < 0 || !strings.has_prefix(t, "struct {") && !strings.has_prefix(t, "struct #") {
+		return
+	}
+	parts := split_list(t[open + 1:len(t) - 1])
+	fields = make([]Struct_Field, len(parts))
+	for part, i in parts {
+		colon := strings.index_byte(part, ':')
+		fields[i] = {strings.trim_space(part[:max(colon, 0)]), strings.trim_space(part[colon + 1:])}
+	}
+	return fields, strings.contains(t[:open], "#raw_union"), true
+}
+
+// Fields with `using` or `#subtype`. Only structures declared at file scope are supported, others have none.
+using_fields :: proc(p: ^Program, type: string) -> []Struct_Field {
+	name := strings.trim_space(type)
+	if i := strings.index_byte(name, '('); i > 0 {
+		name = name[:i]
+	}
+	name = name[strings.last_index_byte(name, '.') + 1:]
+	entity := p.type_decls[name]
+	if entity == nil || entity.file < 0 || p.types[name] == "" {
+		return nil
+	}
+	file := load_file(p, p.semantics.files[entity.file])
+	if file == nil {
+		return nil
+	}
+	fields: [dynamic]Struct_Field
+	for decl in file.decls {
+		value_decl := decl.derived_stmt.(^ast.Value_Decl) or_continue
+		if len(value_decl.values) != 1 || value_decl.names[0].pos.offset != entity.offset {
+			continue
+		}
+		struct_type := value_decl.values[0].derived_expr.(^ast.Struct_Type) or_continue
+		for field in struct_type.fields.list {
+			if field.flags & {.Using, .Subtype} == {} {
+				continue
+			}
+			for field_name in field.names {
+				append(&fields, Struct_Field{source_text(file, field_name), source_text(file, field.type)})
+			}
+		}
+	}
+	return fields[:]
+}
+
+// Whether a structure or a pointer to it has the field `name` or can be used as the structure `target`.
+provides :: proc(p: ^Program, type, name, target: string, depth := 0) -> bool {
+	t := strings.trim_prefix(strings.trim_space(type), "^")
+	if target != "" && same_fields(p, t, target) {
+		return true
+	}
+	fields, _, _ := struct_fields(p, t)
+	for field in fields {
+		if name != "" && field.name == name {
+			return true
+		}
+	}
+	if depth < 8 {
+		for field in using_fields(p, t) {
+			if provides(p, field.type, name, target, depth + 1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Whether memory of `a` may be accessed as `b` without mixing up fields.
+same_fields :: proc(p: ^Program, a, b: string) -> bool {
+	base_name :: proc(type: string) -> string {
+		name := strings.trim_space(type)
+		if i := strings.index_byte(name, '('); i > 0 {
+			name = name[:i]
+		}
+		return name[strings.last_index_byte(name, '.') + 1:]
+	}
+	resolved := resolve_type(p, a)
+	return a != "" && b != "" && (base_name(a) == base_name(b) || resolved != "" && resolved == resolve_type(p, b))
 }
 
 // Whether the elements are stored directly in the value.

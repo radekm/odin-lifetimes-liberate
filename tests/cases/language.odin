@@ -123,7 +123,7 @@ fields :: proc(d: ^Derived) {
 	defer free_all(a)
 	copied := new(Derived, a)
 	copied.base = d.base
-	copied.link = new(int, a) // UNVERIFIED
+	copied.link = new(int, a) // ERROR
 	d.link = nil
 }
 

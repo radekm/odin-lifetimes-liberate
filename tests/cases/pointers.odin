@@ -39,7 +39,7 @@ changed_allocator :: proc() {
 	{
 		defer virtual.arena_destroy(&inner_arena)
 		pb := &b
-		pb^ = virtual.arena_allocator(&inner_arena) // ERROR
+		pb^ = virtual.arena_allocator(&inner_arena)
 		x = new(int, b) // ERROR
 	}
 	_ = x

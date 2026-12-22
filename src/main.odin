@@ -49,9 +49,11 @@ Program :: struct {
 	semantics:   tool_format.Semantics,
 	files:       map[string]^ast.File, // by full path, filled lazily
 	types:       map[string]string, // definitions of named types, empty when ambiguous
+	type_decls:  map[string]^tool_format.Entity, // of the same types
 	annotations: map[string]Annotation,
 	odin_root:   string,
 	procs:       map[^ast.Proc_Lit]^Procedure, // those with a body in the checked package
+	paths:       strings.Intern,
 	pass:        int,
 	is_stale:    bool, // a summary has grown after it was used
 	allocator:   mem.Allocator, // of everything above
@@ -106,6 +108,7 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 		allocator = context.allocator,
 	}
 	p := &program
+	strings.intern_init(&p.paths)
 
 	parse_annotations(&p.annotations, "core.txt", #load("../annotations/core.txt", string)) or_return
 	for name in annotation_files {
@@ -162,15 +165,26 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 		return nil, false
 	}
 
-	for entity in p.semantics.entities {
+	for &entity in p.semantics.entities {
 		if entity.kind != .Type || entity.type < 0 {
 			continue
 		}
 		definition := p.semantics.types[entity.type]
+		if strings.has_prefix(definition, "struct ") && strings.has_suffix(definition, " fields...}") {
+			// Types of fields aren't exported when there are many of them.
+			full := strings.builder_make()
+			strings.write_string(&full, definition[:strings.index_byte(definition, '{') + 1])
+			for field in entity.fields {
+				fmt.sbprintf(&full, "%s: , ", field.name)
+			}
+			strings.write_string(&full, "}")
+			definition = strings.to_string(full)
+		}
 		if old, found := p.types[entity.name]; found && old != definition {
 			definition = ""
 		}
 		p.types[entity.name] = definition
+		p.type_decls[entity.name] = &entity
 	}
 	// Nearly every allocating procedure returns it, but it's exported only when the checked code uses its name.
 	if "Allocator_Error" not_in p.types {
