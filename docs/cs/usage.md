@@ -45,13 +45,25 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Když ve vnořeném bloku následuje `return`, aréna se uvolní na konci procedury.
 - Pro každou proceduru kontrolovaného balíčku se odvodí [anotace](annotations.md): kam tečou její parametry a které
   z nich uvolní. Volající ji použijí stejně jako napsanou. Rekurzivní procedury se opakují, dokud se něco mění.
+- `context` je skrytý parametr. Jeho změna platí do konce bloku, takže jeho obsah závisí jen na místě v kódu.
+  `free_all(context.allocator)` a `free_all(context.temp_allocator)` se berou jako uvolnění kteréhokoli jiného parametru.
+  `main` nemá volajícího, takže problémy s arénami, které uvolňuje, se hlásí přímo v ní.
+- Dynamické pole nebo mapa bez alokátoru si vezme alokátor z `context` tam, kde roste. Když už může mít jiný a ten
+  z `context` by nežil dost dlouho, je alokace neověřená.
+- Po `runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()` se nová paměť z `context.temp_allocator` uvolní na konci bloku. Starší
+  dočasné paměti se to netýká, ani té od volajících. Když jiný alokátor použitý pod guardem může být stejná aréna
+  a není vyloučený pomocí `ignore = allocator == context.temp_allocator`, je neověřené volání, které oba předává.
 - Ukazatel nejde uložit tam, kde by přežil svůj cíl. Toto pravidlo je přísnější než v článku.
 
 ## Omezení
 
 - Arénu jde uvolnit jen na konci bloku nebo `defer`. Uvolnění uprostřed bloku se hlásí jako neověřené. Za prostředek se
   považuje i konec bloku `when` a uvolnění, za kterým je `break` nebo `continue`.
-- Uvolnění `context.allocator`, `context.temp_allocator` nebo globální arény se hlásí jako neověřené.
+- Uvolnění globální arény se hlásí jako neověřené, stejně jako uvolnění alokátoru z `runtime.default_context()` nebo
+  alokátoru pod guardem.
+- Alokátor schovaný ve struktuře, která se pod guardem předá jiné proceduře, se s hlídaným alokátorem neporovnává.
+- Procedury s atributy `@(deferred_*)` jsou neověřené, kromě guardů popsaných [anotacemi](annotations.md).
+- Paměť vrácená neověřenou procedurou má neznámou životnost. Uložení ukazatelů do ní je neověřené.
 - Procedury z jiných balíčků potřebují anotace, jejich těla se nekontrolují.
 - Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné, včetně polí.
 - Všechny hodnoty z jedné arény se považují za jednu proměnnou, takže se nerozliší stejné pole různých hodnot.

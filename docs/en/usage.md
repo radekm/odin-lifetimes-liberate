@@ -46,13 +46,26 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
 - An [annotation](annotations.md) is inferred for each procedure of the checked package: where its parameters flow and
   which of them it frees. Its callers use it like a written one. Recursive procedures are repeated until nothing
   changes.
+- `context` is a hidden parameter. Its change lasts until the end of the block, so what it contains depends only on the
+  place in the code. `free_all(context.allocator)` and `free_all(context.temp_allocator)` are handled like freeing any
+  other parameter. `main` has no caller, so problems with arenas which it frees are reported there.
+- A dynamic array or map without an allocator takes the one from `context` where it grows. When it may already have
+  another one and the one from `context` wouldn't live long enough, the allocation is unverified.
+- After `runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()`, new memory from `context.temp_allocator` is freed at the end of the
+  block. Older temporary memory isn't affected, neither is that of callers. When another allocator used under the guard
+  can be the same arena and isn't excluded by `ignore = allocator == context.temp_allocator`, the call which passes both
+  is unverified.
 - A pointer can't be stored where it would outlive its target. This rule is stricter than the paper.
 
 ## Limitations
 
 - Arenas can be freed only at the end of a block or `defer`. Freeing in the middle of a block is unverified. The end of
   a `when` block counts as the middle, and so does freeing followed by `break` or `continue`.
-- Freeing `context.allocator`, `context.temp_allocator` or a global arena is unverified.
+- Freeing a global arena is unverified, and so is freeing an allocator from `runtime.default_context()` or a guarded one.
+- An allocator hidden in a structure which is passed under a guard to another procedure isn't compared with the guarded
+  one.
+- Procedures with `@(deferred_*)` attributes are unverified, except for guards described by [annotations](annotations.md).
+- Memory returned by an unverified procedure has an unknown lifetime. Storing pointers there is unverified.
 - Procedures from other packages need annotations, their bodies are not checked.
 - The first two dereferences of a parameter are distinguished, all deeper ones are considered the same, including
   fields.

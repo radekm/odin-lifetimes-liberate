@@ -12,7 +12,7 @@ There is one procedure per line, `#` starts a comment:
 ```
 core:strings.clone        return <- allocator
 core:strings.split        return <- allocator, return^ <- s
-base:runtime.append_elem  array^^ <- arg
+base:runtime.append_elem  array^^ <- arg, grow array^
 base:runtime.mem_free_all free allocator
 core:fmt.println
 app.make_node             return <- allocator, return^ <- name
@@ -22,7 +22,9 @@ app.register              {outside}^ <- node
 - The name is `collection:path.procedure` for `base`, `core` and `vendor`, and `package.procedure` for everything else.
   Members of a procedure group are annotated separately.
 - `dst <- src` says that `dst` may contain pointers from `src`. Both are names of parameters or results. `{outside}`
-  is memory which isn't reached by parameters: globals and `context`. `context.allocator` can be used as a source too.
+  is memory which isn't reached by parameters: globals.
+- `context` is a parameter too: `return <- context.temp_allocator`, `free context.allocator`. It can't be a destination,
+  because changes made by the called procedure aren't visible to the caller.
 - Each result is separate. `return.0` is the first one, `return.1` the second one and so on, `return` is short for
   `return.0`. Commas separate flows, not results.
 - Each `^` is one dereference. `array^^` are elements of a dynamic array passed by a pointer, `s^` are elements of a
@@ -34,9 +36,14 @@ app.register              {outside}^ <- node
   the call is unverified.
 - `free param` says that the procedure frees the arena behind the parameter. It can be dereferenced too:
   `free state^.allocator`.
+- `grow path` says that the dynamic array or map at `path` allocates from `context.allocator` when it has no allocator
+  yet: `grow array^`, `grow b^.buf`.
+- `guard path` says that memory allocated from the allocator after the call is freed at the end of the caller's block.
+  The path is either `context.temp_allocator` or `return` when the allocator is the result.
 - A name alone says that no pointers are kept. It's enough only when the results can't contain pointers.
 
-A call without an annotation is unverified only when it gets a pointer to local memory.
+A call without an annotation is unverified only when it gets a pointer to local memory. `context` counts too, unless the
+calling convention doesn't pass it, as in `proc "contextless"` and `proc "c"`.
 
 ## Pointers to fields
 
