@@ -1,7 +1,7 @@
 # Použití
 
-Liberate hledá ukazatele do paměti arény, které by se mohly použít po jejím uvolnění. Každou proceduru kontroluje
-samostatně a kontrolovaný kód není potřeba měnit. Metoda vychází z článku
+Liberate hledá ukazatele do paměti arény, které by se mohly použít po jejím uvolnění. Ukazatele sleduje i přes volané
+procedury a kontrolovaný kód není potřeba měnit. Metoda vychází z článku
 [When Lifetimes Liberate](../when-lifetimes-liberate.pdf).
 
 ```
@@ -18,15 +18,16 @@ run :: proc() -> ^Node {
 	a := virtual.arena_allocator(&arena)
 	defer free_all(a)
 	n := new(Node, a)
-	return n // Error: the returned value may point to `arena`, which is freed by `defer` on line 4
+	return n // Error: the returned value may point to `arena`, which is freed on line 4
 }
 ```
 
 Hlášení jsou dvojího druhu:
 
 - `Error`: ukazatel může přežít paměť, na kterou ukazuje.
-- `Unverified`: nástroj kódu nerozumí nebo volaná procedura nemá [anotaci](annotations.md). Nejistá hodnota se pak
-  považuje za neškodnou, takže chyby, které by z ní plynuly, se nehlásí.
+- `Unverified`: nástroj kódu nerozumí nebo volaná procedura nemá ani tělo v kontrolovaném balíčku, ani
+  [anotaci](annotations.md). Nejistá hodnota se pak považuje za neškodnou, takže chyby, které by z ní plynuly, se
+  nehlásí. Když nejistá hodnota přišla z parametru, hlásí se u volajících, kteří předají lokální paměť.
 
 Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) a 3 (kontrola nemohla proběhnout).
 
@@ -37,17 +38,27 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Alokátor je obyčejná hodnota, takže `new(T, a)` dosáhne tam, kam `a`.
 - Množiny jen rostou a procedura se prochází, dokud růst nepřestanou. Na pořadí příkazů nezáleží a control flow graf
   není potřeba.
-- Aréna se uvolní na konci bloku, ve kterém je `defer free_all(a)`. S blokem končí i lokální proměnné.
+- Aréna se uvolní na konci bloku, ve kterém je `defer free_all(a)`, nebo `free_all(a)` jako poslední příkaz. Za ním smí
+  být jen `return` a další volání, která uvolňují arény. S blokem končí i lokální proměnné.
+- Když ve vnořeném bloku následuje `return`, aréna se uvolní na konci procedury.
+- Pro každou proceduru kontrolovaného balíčku se odvodí [anotace](annotations.md): kam tečou její parametry a které
+  z nich uvolní. Volající ji použijí stejně jako napsanou. Rekurzivní procedury se opakují, dokud se něco mění.
 - Ukazatel nejde uložit tam, kde by přežil svůj cíl. Toto pravidlo je přísnější než v článku.
 
 ## Omezení
 
-- Arénu může uvolnit jen poslední volání v `defer`. Uvolnění uprostřed bloku se hlásí jako neověřené.
-- Uvolnění arény, která přišla od volajícího, se hlásí jako neověřené. Týká se to i `context.temp_allocator`.
+- Arénu jde uvolnit jen na konci bloku nebo `defer`. Uvolnění uprostřed bloku se hlásí jako neověřené. Za prostředek se
+  považuje i konec bloku `when` a uvolnění, za kterým je `break` nebo `continue`.
+- Uvolnění `context.allocator`, `context.temp_allocator` nebo globální arény se hlásí jako neověřené.
+- Procedury z jiných balíčků potřebují anotace, jejich těla se nekontrolují.
+- Pole struktury se nerozlišují. Ukazatel uložený v jednom poli se může najít v jiném, takže struktury, které odkazují
+  na mnoho věcí, mohou způsobit falešné chyby.
+- Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné.
 - `free` a `delete` jednotlivých alokací se ignorují, stejně jako paměť, kterou po sobě nechá rostoucí pole nebo mapa.
 - Anotacím se věří, s těly procedur se neporovnávají.
 - Předpokládá se, že si volaná procedura neponechá pole vytvořené pro variadické argumenty.
 - Paměť lokální arény, která se nikdy neuvolní, se považuje za ztracenou na konci bloku arény.
-- Procedury se kontrolují nezávisle, takže uložení jednoho parametru do paměti druhého se ve volané proceduře nehlásí.
-  Volající pro takové volání potřebuje anotaci.
+- Uložení jednoho parametru do paměti druhého se nehlásí ve volané proceduře, ale u volajících, kterým to vadí.
+- Ukazatel na samotnou arénu nejde odlišit od ukazatele na arénu stejného typu, která je z ní alokovaná, takže použití
+  po uvolnění arény se hlásí jako neověřené.
 - Vlákna se neuvažují.
