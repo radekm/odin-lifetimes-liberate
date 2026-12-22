@@ -27,9 +27,53 @@ app.register              {outside}^ <- node
   `return.0`. Commas separate flows, not results.
 - Each `^` is one dereference. `array^^` are elements of a dynamic array passed by a pointer, `s^` are elements of a
   slice. A parameter used as a destination needs at least one `^`.
+- `.field` is a field of a structure: `return <- state^.allocator`, `pair^.left <- value`. Only the outermost field of
+  each structure is used, and without it all fields are meant.
+- `&` at the beginning means a pointer to the field instead of what is stored in it, see [below](#pointers-to-fields).
 - `dst <- {}` says that `dst` contains no pointers. A result which may contain pointers has to be mentioned, otherwise
   the call is unverified.
-- `free param` says that the procedure frees the arena behind the parameter. It can be dereferenced too: `free state^`.
+- `free param` says that the procedure frees the arena behind the parameter. It can be dereferenced too:
+  `free state^.allocator`.
 - A name alone says that no pointers are kept. It's enough only when the results can't contain pointers.
 
 A call without an annotation is unverified only when it gets a pointer to local memory.
+
+## Pointers to fields
+
+`&` has the same meaning as in Odin. But `^` is always written, so `state.arena` in Odin is `state^.arena` here.
+
+```odin
+State :: struct {
+	arena:     virtual.Arena, // the arena is a part of the structure
+	allocator: mem.Allocator, // points to an arena which is somewhere else
+}
+
+get_allocator :: proc(state: ^State) -> mem.Allocator {
+	return state.allocator
+}
+
+get_arena :: proc(state: ^State) -> ^virtual.Arena {
+	return &state.arena
+}
+
+free_allocator :: proc(state: ^State) {
+	free_all(state.allocator)
+}
+
+destroy_arena :: proc(state: ^State) {
+	virtual.arena_destroy(&state.arena)
+}
+```
+
+```
+app.get_allocator         return <- state^.allocator
+app.get_arena             return <- &state^.arena
+app.free_allocator        free state^.allocator
+app.destroy_arena         free &state^.arena
+```
+
+- `state^.allocator` is what is stored in the field, so the result of `get_allocator` points to the arena behind the
+  allocator.
+- `&state^.arena` is the address of the field, so the result of `get_arena` points into `state`. Without `&` the result
+  would point only where pointers stored in the arena do, and returning `get_arena(&state)` for a local `state` wouldn't
+  be reported.
