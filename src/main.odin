@@ -35,13 +35,25 @@ Diagnostic :: struct {
 	text: string,
 }
 
+Procedure :: struct {
+	exported:    ^tool_format.Exported_File,
+	file:        ^ast.File,
+	lit:         ^ast.Proc_Lit,
+	summary:     Annotation, // inferred, it only grows
+	is_used:     bool, // `summary` was already read by a caller
+	pass:        int, // the last one which checked it
+	diagnostics: [dynamic]Diagnostic, // of the last pass
+}
+
 Program :: struct {
 	semantics:   tool_format.Semantics,
 	files:       map[string]^ast.File, // by full path, filled lazily
 	types:       map[string]string, // definitions of named types, empty when ambiguous
 	annotations: map[string]Annotation,
 	odin_root:   string,
-	diagnostics: [dynamic]Diagnostic,
+	procs:       map[^ast.Proc_Lit]^Procedure, // those with a body in the checked package
+	pass:        int,
+	is_stale:    bool, // a summary has grown after it was used
 	allocator:   mem.Allocator, // of everything above
 }
 
@@ -89,9 +101,9 @@ main :: proc() {
 // Everything is allocated with `context.allocator` and never freed. Prints why when it fails.
 check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics: []Diagnostic, ok: bool) {
 	program := Program {
-		files       = make(map[string]^ast.File),
-		diagnostics = make([dynamic]Diagnostic),
-		allocator   = context.allocator,
+		files     = make(map[string]^ast.File),
+		procs     = make(map[^ast.Proc_Lit]^Procedure),
+		allocator = context.allocator,
 	}
 	p := &program
 
@@ -165,6 +177,7 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 		p.types["Allocator_Error"] = "enum u8 {}"
 	}
 
+	procs: [dynamic]^Procedure
 	for &exported in p.semantics.exported {
 		file := load_file(p, p.semantics.files[exported.file])
 		if file == nil {
@@ -195,14 +208,29 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 			ast.walk(&visitor, decl)
 		}
 		for lit in collector.procs {
-			check_proc(p, &exported, file, lit)
+			procedure := new_clone(Procedure{exported = &exported, file = file, lit = lit})
+			p.procs[lit] = procedure
+			append(&procs, procedure)
 		}
 	}
 
-	slice.stable_sort_by(p.diagnostics[:], proc(a, b: Diagnostic) -> bool {
+	// Callees are checked before their callers, so only recursion needs more passes.
+	for p.pass == 0 || p.is_stale {
+		p.pass += 1
+		p.is_stale = false
+		for procedure in procs {
+			check_proc(p, procedure)
+		}
+	}
+
+	all: [dynamic]Diagnostic
+	for procedure in procs {
+		append(&all, ..procedure.diagnostics[:])
+	}
+	slice.stable_sort_by(all[:], proc(a, b: Diagnostic) -> bool {
 		return a.pos.file < b.pos.file || a.pos.file == b.pos.file && a.pos.offset < b.pos.offset
 	})
-	return p.diagnostics[:], true
+	return all[:], true
 }
 
 is_inactive :: proc(exported: ^tool_format.Exported_File, offset: int) -> bool {

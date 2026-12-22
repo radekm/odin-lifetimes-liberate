@@ -1,12 +1,17 @@
 package liberate
 
 import "core:fmt"
+import "core:odin/tokenizer"
 import "core:strings"
 
-// `name^^` has `derefs` = 2. The name `{}` is a source without pointers.
+NO_POINTERS :: "{}"
+OUTSIDE_NAME :: "{outside}" // memory not reached by parameters: globals and `context`
+
+// `name^^` has `derefs` = 2.
 Path :: struct {
 	name:   string,
 	derefs: int,
+	deep:   bool, // inferred only, any number of further dereferences
 }
 
 Flow :: struct {
@@ -14,9 +19,24 @@ Flow :: struct {
 	src: Path,
 }
 
+// The arena behind `path` is released at the end of the procedure.
+Freed_Path :: struct {
+	path: Path,
+	sure: bool,
+}
+
+// Pointers from `path` get somewhere the checker doesn't understand.
+Unverified_Path :: struct {
+	path: Path,
+	pos:  tokenizer.Pos,
+	text: string,
+}
+
+// Written by hand or inferred from the body of the procedure.
 Annotation :: struct {
-	flows: [dynamic]Flow,
-	frees: [dynamic]string, // parameters whose arena is released
+	flows:      [dynamic]Flow,
+	frees:      [dynamic]Freed_Path,
+	unverified: [dynamic]Unverified_Path, // inferred only
 }
 
 // Later files override earlier ones.
@@ -57,8 +77,10 @@ parse_annotations :: proc(annotations: ^map[string]Annotation, file_name, text: 
 
 			arrow := strings.index(item, "<-")
 			if arrow < 0 && strings.has_prefix(item, "free ") {
-				append(&annotation.frees, strings.trim_space(item[len("free "):]))
-				continue
+				if path, path_ok := parse_path(item[len("free "):]); path_ok {
+					append(&annotation.frees, Freed_Path{path, true})
+					continue
+				}
 			}
 			dst, dst_ok := parse_path(item[:max(arrow, 0)])
 			src, src_ok := parse_path(item[arrow + 2:] if arrow >= 0 else "")

@@ -158,7 +158,7 @@ calls :: proc(callback: proc(n: ^Node)) {
 	a := virtual.arena_allocator(&arena)
 	defer free_all(a)
 	n := make_node("x", a)
-	unknown(n) // UNVERIFIED
+	unknown(n)
 	callback(n) // UNVERIFIED
 	callback(nil)
 	unknown(make_node("x"))
