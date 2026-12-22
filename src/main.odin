@@ -13,6 +13,7 @@ import "core:odin/parser"
 import "core:odin/tokenizer"
 import tool_format "core:odin/tool-format"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strings"
 
@@ -35,25 +36,48 @@ Diagnostic :: struct {
 	text: string,
 }
 
+// Dependencies with more flows are considered not understood. Without the limit inference takes minutes when a program
+// uses packages with big recursive procedures such as `core:odin/parser`.
+MAX_DEPENDENCY_FLOWS :: 100
+
 Procedure :: struct {
-	exported:    ^tool_format.Exported_File,
-	file:        ^ast.File,
-	lit:         ^ast.Proc_Lit,
-	summary:     Annotation, // inferred, it only grows
-	is_used:     bool, // `summary` was already read by a caller
-	pass:        int, // the last one which checked it
-	diagnostics: [dynamic]Diagnostic, // of the last pass
+	exported:       ^tool_format.Exported_File,
+	file:           ^ast.File,
+	lit:            ^ast.Proc_Lit,
+	pkg:            ^Package,
+	summary:        Annotation, // inferred, it only grows
+	id:             int, // index in `Program.proc_list`
+	users:          map[int]struct{}, // ids of those which read `summary`
+	is_current:     bool, // no summary it has read has grown since it was checked
+	is_dependency:  bool, // it's from another package, only its first problem is remembered
+	is_too_complex: bool, // `MAX_DEPENDENCY_FLOWS` was exceeded
+	pass:           int, // the last one which visited it
+	diagnostics:    [dynamic]Diagnostic, // of the last check, empty for dependencies
+}
+
+// Types by their names without packages, the way they are exported.
+Package :: struct {
+	types:      map[string]string, // definitions, empty when ambiguous
+	type_decls: map[string]^tool_format.Entity,
+}
+
+Declaration :: struct {
+	file:   int,
+	offset: int,
 }
 
 Program :: struct {
 	semantics:   tool_format.Semantics,
 	files:       map[string]^ast.File, // by full path, filled lazily
-	types:       map[string]string, // definitions of named types, empty when ambiguous
-	type_decls:  map[string]^tool_format.Entity, // of the same types
+	packages:    map[string]^Package, // by directory, filled lazily
+	all_types:   Package, // of the whole program
+	pkg:         ^Package, // of the procedure being checked
 	annotations: map[string]Annotation,
 	odin_root:   string,
 	main:        ^ast.Proc_Lit, // nil when the checked package has none
-	procs:       map[^ast.Proc_Lit]^Procedure, // those with a body in the checked package
+	procs:       map[^ast.Proc_Lit]^Procedure, // all from the checked package and called ones from others
+	proc_list:   [dynamic]^Procedure, // the same
+	proc_lits:   map[Declaration]^ast.Proc_Lit, // of called procedures, nil when not found
 	paths:       strings.Intern,
 	pass:        int,
 	is_stale:    bool, // a summary has grown after it was used
@@ -105,7 +129,10 @@ main :: proc() {
 check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics: []Diagnostic, ok: bool) {
 	program := Program {
 		files     = make(map[string]^ast.File),
+		packages  = make(map[string]^Package),
 		procs     = make(map[^ast.Proc_Lit]^Procedure),
+		proc_list = make([dynamic]^Procedure),
+		proc_lits = make(map[Declaration]^ast.Proc_Lit),
 		allocator = context.allocator,
 	}
 	p := &program
@@ -138,6 +165,76 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 	root := run_odin({"odin", "root"}) or_return
 	p.odin_root = strings.trim_right(strings.trim_space(root), "/\\")
 
+	// Links in the path would hide that a file belongs to a collection.
+	target_path, path_err := os.get_absolute_path(target, context.allocator)
+	if path_err != nil {
+		fmt.eprintfln("Cannot find %s: %v", target, path_err)
+		return nil, false
+	}
+
+	collections: map[string]string
+	for name in ([]string{"base", "core", "vendor", "shared"}) {
+		collections[name] = strings.concatenate({p.odin_root, "/", name})
+	}
+	for flag in flags {
+		if equals := strings.index_byte(flag, '='); equals >= 0 && strings.has_prefix(flag, "-collection:") {
+			collections[flag[len("-collection:"):equals]] = flag[equals + 1:]
+		}
+	}
+
+	// Semantics are exported only for listed files. Those excluded from the build are ignored by `odin`, so it's enough
+	// to list everything in imported directories.
+	files: [dynamic]string
+	directories: map[string]struct{}
+	add_directory :: proc(files: ^[dynamic]string, directories: ^map[string]struct{}, path: string) {
+		if path in directories {
+			return
+		}
+		directories[path] = {}
+		entries, _ := os.read_all_directory_by_path(path, context.allocator)
+		for entry in entries {
+			if strings.has_suffix(entry.name, ".odin") {
+				append(files, strings.concatenate({path, "/", entry.name}))
+			}
+		}
+	}
+	is_file := strings.has_suffix(target_path, ".odin")
+	if is_file {
+		append(&files, target_path)
+	} else {
+		add_directory(&files, &directories, target_path)
+	}
+	target_files: map[string]struct{}
+	for file in files {
+		target_files[file] = {}
+	}
+	add_directory(&files, &directories, strings.concatenate({p.odin_root, "/base/runtime"})) // imported implicitly
+	for i := 0; i < len(files); i += 1 {
+		text, err := os.read_entire_file(files[i], context.allocator)
+		if err != nil {
+			continue // `odin` reports it when it's needed
+		}
+		rest := string(text)
+		for line in strings.split_lines_iterator(&rest) {
+			start := strings.index_any(line, "\"`")
+			if start < 0 || !strings.has_prefix(strings.trim_space(line), "import") {
+				continue
+			}
+			path := line[start + 1:]
+			path = path[:max(strings.index_byte(path, line[start]), 0)]
+			directory := filepath.dir(files[i])
+			if colon := strings.index_byte(path, ':'); colon >= 0 {
+				directory, path = collections[path[:colon]], path[colon + 1:]
+			}
+			if directory == "" || path == "" {
+				continue
+			}
+			if joined, join_err := filepath.join({directory, path}, context.allocator); join_err == nil {
+				add_directory(&files, &directories, joined)
+			}
+		}
+	}
+
 	semantics_file, temp_err := os.create_temp_file("", "liberate-*.cbor")
 	if temp_err != nil {
 		fmt.eprintfln("Cannot create a temporary file: %v", temp_err)
@@ -148,9 +245,12 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 	defer os.remove(semantics_path)
 
 	command: [dynamic]string
-	append(&command, "odin", "check", target, "-no-entry-point", "-export-semantics:cbor")
+	append(&command, "odin", "check", target_path, "-no-entry-point", "-export-semantics:cbor")
 	append(&command, fmt.aprintf("-export-semantics-file:%s", semantics_path))
-	if strings.has_suffix(target, ".odin") {
+	for file in files {
+		append(&command, strings.concatenate({"-export-semantics-for:", file}))
+	}
+	if is_file {
 		append(&command, "-file")
 	}
 	append(&command, ..flags)
@@ -167,38 +267,17 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 	}
 
 	for &entity in p.semantics.entities {
-		if entity.kind != .Type || entity.type < 0 {
+		add_type(p, &p.all_types, &entity)
+	}
+
+	exported_count := 0
+	for &exported, i in p.semantics.exported {
+		path := p.semantics.files[exported.file]
+		if path not_in target_files {
 			continue
 		}
-		definition := p.semantics.types[entity.type]
-		if strings.has_prefix(definition, "struct ") && strings.has_suffix(definition, " fields...}") {
-			// Types of fields aren't exported when there are many of them.
-			full := strings.builder_make()
-			strings.write_string(&full, definition[:strings.index_byte(definition, '{') + 1])
-			for field in entity.fields {
-				fmt.sbprintf(&full, "%s: , ", field.name)
-			}
-			strings.write_string(&full, "}")
-			definition = strings.to_string(full)
-		}
-		if old, found := p.types[entity.name]; found && old != definition {
-			definition = ""
-		}
-		p.types[entity.name] = definition
-		p.type_decls[entity.name] = &entity
-	}
-	// Nearly every allocating procedure returns it, but it's exported only when the checked code uses its name.
-	if "Allocator_Error" not_in p.types {
-		p.types["Allocator_Error"] = "enum u8 {}"
-	}
-
-	if "Context" not_in p.types {
-		p.types["Context"] = CONTEXT_TYPE // the same, `context` has no type name
-	}
-
-	procs: [dynamic]^Procedure
-	for &exported in p.semantics.exported {
-		file := load_file(p, p.semantics.files[exported.file])
+		exported_count += 1
+		file := load_file(p, path)
 		if file == nil {
 			return nil, false
 		}
@@ -232,29 +311,96 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 			}
 		}
 		for lit in collector.procs {
-			procedure := new_clone(Procedure{exported = &exported, file = file, lit = lit})
-			p.procs[lit] = procedure
-			append(&procs, procedure)
+			add_procedure(p, i, lit, is_dependency = false)
 		}
 	}
+
+	if exported_count == 0 {
+		fmt.eprintfln("Semantics of %s weren't exported", target)
+		return nil, false
+	}
+	target_count := len(p.proc_list)
 
 	// Callees are checked before their callers, so only recursion needs more passes.
 	for p.pass == 0 || p.is_stale {
 		p.pass += 1
 		p.is_stale = false
-		for procedure in procs {
-			check_proc(p, procedure)
+		for i := 0; i < len(p.proc_list); i += 1 { // it grows
+			check_proc(p, p.proc_list[i])
 		}
 	}
 
 	all: [dynamic]Diagnostic
-	for procedure in procs {
+	for procedure in p.proc_list[:target_count] {
 		append(&all, ..procedure.diagnostics[:])
 	}
 	slice.stable_sort_by(all[:], proc(a, b: Diagnostic) -> bool {
 		return a.pos.file < b.pos.file || a.pos.file == b.pos.file && a.pos.offset < b.pos.offset
 	})
 	return all[:], true
+}
+
+add_type :: proc(p: ^Program, pkg: ^Package, entity: ^tool_format.Entity) {
+	if entity.kind != .Type || entity.type < 0 {
+		return
+	}
+	definition := p.semantics.types[entity.type]
+	if strings.has_prefix(definition, "struct ") && strings.has_suffix(definition, " fields...}") {
+		// Types of fields aren't exported when there are many of them.
+		full := strings.builder_make()
+		strings.write_string(&full, definition[:strings.index_byte(definition, '{') + 1])
+		for field in entity.fields {
+			fmt.sbprintf(&full, "%s: , ", field.name)
+		}
+		strings.write_string(&full, "}")
+		definition = strings.to_string(full)
+	}
+	if old, found := pkg.types[entity.name]; found && old != definition {
+		definition = ""
+	}
+	pkg.types[entity.name] = definition
+	pkg.type_decls[entity.name] = entity
+}
+
+// `file` is an index into `Semantics.exported`, it must be already loaded.
+add_procedure :: proc(p: ^Program, file: int, lit: ^ast.Proc_Lit, is_dependency: bool) {
+	context.allocator = p.allocator
+	exported := &p.semantics.exported[file]
+	path := p.semantics.files[exported.file]
+	directory := filepath.dir(path)
+	pkg := p.packages[directory]
+	if pkg == nil {
+		// Types named in the package come first, others are used only when their name is unique.
+		pkg = new(Package)
+		p.packages[directory] = pkg
+		for other in p.semantics.exported {
+			if filepath.dir(p.semantics.files[other.file]) != directory {
+				continue
+			}
+			for idents in ([][]i32{other.uses, other.definitions}) {
+				for i := 1; i < len(idents); i += 2 {
+					add_type(p, pkg, &p.semantics.entities[idents[i]])
+				}
+			}
+		}
+		for name, definition in p.all_types.types {
+			if name not_in pkg.types {
+				pkg.types[name] = definition
+				pkg.type_decls[name] = p.all_types.type_decls[name]
+			}
+		}
+	}
+	procedure := new_clone(Procedure {
+		exported      = exported,
+		file          = p.files[path],
+		lit           = lit,
+		pkg           = pkg,
+		is_dependency = is_dependency,
+		id            = len(p.proc_list),
+		users         = make(map[int]struct{}),
+	})
+	p.procs[lit] = procedure
+	append(&p.proc_list, procedure)
 }
 
 is_inactive :: proc(exported: ^tool_format.Exported_File, offset: int) -> bool {

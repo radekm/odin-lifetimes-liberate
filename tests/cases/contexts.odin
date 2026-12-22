@@ -20,6 +20,7 @@ State :: struct {
 }
 
 last: ^Node
+convert: proc(text: string) -> cstring
 names: map[string]int
 numbers: [dynamic]int
 
@@ -30,7 +31,7 @@ main :: proc() {
 		text := fmt.tprintf("%d", i)
 		longest = text // ERROR
 		keep_node(&Node{name = text}) // ERROR
-		unknown := strings.unsafe_string_to_cstring(text) // UNVERIFIED
+		unknown := convert(text) // UNVERIFIED
 		fmt.println(unknown)
 		free_all(context.temp_allocator)
 	}

@@ -110,12 +110,16 @@ Checker :: struct {
 	is_main:      bool, // there's no caller to report problems
 }
 
-// Fills `procedure.summary` and `procedure.diagnostics`, once per pass.
+// Fills `procedure.summary` and `procedure.diagnostics`, at most once per pass.
 check_proc :: proc(p: ^Program, procedure: ^Procedure) {
-	if procedure.pass == p.pass {
+	if procedure.pass == p.pass || procedure.is_current || procedure.is_too_complex {
 		return
 	}
 	procedure.pass = p.pass
+	procedure.is_current = true
+	caller_pkg := p.pkg
+	p.pkg = procedure.pkg
+	defer p.pkg = caller_pkg
 	procedure.diagnostics = make([dynamic]Diagnostic, p.allocator)
 	lit := procedure.lit
 
@@ -326,7 +330,25 @@ extend_summary :: proc(c: ^Checker, items: ^[dynamic]$T, item: T) {
 		items.allocator = c.p.allocator
 	}
 	append(items, item)
-	c.p.is_stale ||= c.procedure.is_used
+	when T == Flow {
+		c.procedure.is_too_complex ||= c.procedure.is_dependency && len(items) > MAX_DEPENDENCY_FLOWS
+	}
+	recheck_users(c)
+}
+
+recheck_users :: proc(c: ^Checker) {
+	for user in c.procedure.users {
+		c.p.proc_list[user].is_current = false
+		c.p.is_stale = true
+	}
+}
+
+// Nobody sees diagnostics of dependencies, so their callers have to report them.
+add_problem :: proc(c: ^Checker, pos: tokenizer.Pos, text: string) {
+	if problem := &c.procedure.summary.problem; problem.text == "" {
+		problem^ = {pos = pos, text = strings.clone(text, c.p.allocator)}
+		recheck_users(c)
+	}
 }
 
 report :: proc(c: ^Checker, kind: Diagnostic_Kind, pos: tokenizer.Pos, format: string, args: ..any) {
@@ -334,6 +356,10 @@ report :: proc(c: ^Checker, kind: Diagnostic_Kind, pos: tokenizer.Pos, format: s
 		return
 	}
 	text := fmt.aprintf(format, ..args)
+	if c.procedure.is_dependency {
+		add_problem(c, pos, text)
+		return
+	}
 	for d in c.procedure.diagnostics {
 		if d.pos.offset == pos.offset && d.text == text {
 			return
@@ -1430,7 +1456,10 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 	if entity != nil && entity.kind == .Procedure && entity.file >= 0 {
 		callee_file = load_file(c.p, c.p.semantics.files[entity.file])
 	}
-	if callee_file != nil {
+	declaration := Declaration{entity.file, entity.offset} if callee_file != nil else {}
+	if found, ok := c.p.proc_lits[declaration]; ok && callee_file != nil {
+		lit = found
+	} else if callee_file != nil {
 		Finder :: struct {
 			offset: int,
 			lit:    ^ast.Proc_Lit,
@@ -1459,6 +1488,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			ast.walk(&visitor, decl)
 		}
 		lit = finder.lit
+		c.p.proc_lits[declaration] = lit
 	}
 
 	Param :: struct {
@@ -1573,25 +1603,34 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		report(c, .Unverified, call.pos, "the declaration of `%s` was not found, its annotation is ignored", key)
 		annotated = false
 	}
-	callee_procedure, inferred := c.p.procs[lit]
-	inferred &&= !annotated
-	if inferred {
+	inferred := false
+	missing := "has no annotation"
+	// Exported files come first.
+	if !annotated && lit != nil && lit.body != nil && entity.file < len(c.p.semantics.exported) {
+		if lit not_in c.p.procs {
+			add_procedure(c.p, entity.file, lit, is_dependency = true)
+		}
+		callee_procedure := c.p.procs[lit]
 		check_proc(c.p, callee_procedure)
-		callee_procedure.is_used = true
+		callee_procedure.users[c.procedure.id] = {}
 		annotation = callee_procedure.summary
+		inferred = !callee_procedure.is_too_complex
+		if !inferred {
+			missing = "is too complex and has no annotation"
+		}
 	}
 
 	if !annotated && !inferred {
 		if key != "" {
-			unverified(c, everything, call.pos, "`%s` has no annotation", key)
+			unverified(c, everything, call.pos, "`%s` %s", key, missing)
 		} else {
 			unverified(c, everything, call.pos, "it's not known which procedure `%s` calls", callee_text)
 		}
 		// Only Odin's own calling convention passes `context`.
 		has_context := !strings.has_prefix(callee_type, "proc \"") || strings.has_prefix(callee_type, "proc \"odin")
 		if has_context && !is_local(c, everything) {
-			unverified(c, context_values, call.pos, "`%s` has no annotation and gets `context`",
-			           key if key != "" else callee_text)
+			unverified(c, context_values, call.pos, "`%s` %s and gets `context`",
+			           key if key != "" else callee_text, missing)
 		}
 		for &result in results {
 			add(&result, {{var = OUTSIDE, target = UNKNOWN}})
@@ -1837,6 +1876,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		}
 	}
 
+	is_reported := false
 	for item in annotation.unverified {
 		values: Set
 		for value in follow_path(c, params[:], item.path) {
@@ -1848,10 +1888,20 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			}
 		}
 		if is_local(c, values) {
+			is_reported = true
 			report(c, .Unverified, call.pos, "`%s` could not be verified, %s(%d): %s", key,
 			       filepath.base(item.pos.file), item.pos.line, item.text)
 		}
 		pass_unverified(c, values, item.pos, item.text)
+	}
+
+	if problem := annotation.problem; inferred && problem.text != "" && c.phase == .Report {
+		if c.procedure.is_dependency {
+			add_problem(c, problem.pos, problem.text)
+		} else if !is_reported {
+			report(c, .Unverified, call.pos, "`%s` could not be verified, %s(%d): %s", key,
+			       filepath.base(problem.pos.file), problem.pos.line, problem.text)
+		}
 	}
 
 	for freed in annotation.frees {
