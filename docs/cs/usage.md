@@ -36,6 +36,8 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Každá proměnná má množinu proměnných, na jejichž paměť se přes ni dá dostat. Paměť alokovaná z arény patří proměnné
   arény.
 - Alokátor je obyčejná hodnota, takže `new(T, a)` dosáhne tam, kam `a`.
+- Pole struktury se rozlišují, ale jen vnější: `a.b.c` a `a.b.d` jsou totéž. Pole, která se mohou překrývat, se
+  nerozlišují, například v `#raw_union` nebo po přetypování ukazatele na jinou strukturu.
 - Množiny jen rostou a procedura se prochází, dokud růst nepřestanou. Na pořadí příkazů nezáleží a control flow graf
   není potřeba.
 - Aréna se uvolní na konci bloku, ve kterém je `defer free_all(a)`, nebo `free_all(a)` jako poslední příkaz. Za ním smí
@@ -51,9 +53,8 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
   považuje i konec bloku `when` a uvolnění, za kterým je `break` nebo `continue`.
 - Uvolnění `context.allocator`, `context.temp_allocator` nebo globální arény se hlásí jako neověřené.
 - Procedury z jiných balíčků potřebují anotace, jejich těla se nekontrolují.
-- Pole struktury se nerozlišují. Ukazatel uložený v jednom poli se může najít v jiném, takže struktury, které odkazují
-  na mnoho věcí, mohou způsobit falešné chyby.
-- Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné.
+- Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné, včetně polí.
+- Všechny hodnoty z jedné arény se považují za jednu proměnnou, takže se nerozliší stejné pole různých hodnot.
 - `free` a `delete` jednotlivých alokací se ignorují, stejně jako paměť, kterou po sobě nechá rostoucí pole nebo mapa.
 - Anotacím se věří, s těly procedur se neporovnávají.
 - Předpokládá se, že si volaná procedura neponechá pole vytvořené pro variadické argumenty.

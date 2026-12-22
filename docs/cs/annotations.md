@@ -27,10 +27,52 @@ app.register              {outside}^ <- node
   Čárky oddělují toky, ne výsledky.
 - Každá `^` je jedna dereference. `array^^` jsou prvky dynamického pole předaného ukazatelem, `s^` jsou prvky slice.
   Parametr použitý jako cíl potřebuje aspoň jednu `^`.
+- `.pole` je pole struktury: `return <- state^.allocator`, `pair^.left <- value`. Z každé struktury se používá jen
+  vnější pole, bez něj jsou myšlena všechna.
+- `&` na začátku znamená ukazatel na pole místo toho, co je v něm uložené, viz [níže](#ukazatele-na-pole).
 - `cíl <- {}` říká, že cíl žádné ukazatele neobsahuje. Výsledek, který by je obsahovat mohl, se musí uvést, jinak se
   volání hlásí jako neověřené.
 - `free parametr` říká, že procedura uvolní arénu, na kterou parametr vede. I tady jde použít dereference:
-  `free state^`.
+  `free state^.allocator`.
 - Samotné jméno říká, že si procedura žádné ukazatele neponechá. Stačí, jen když je její výsledky nemohou obsahovat.
 
 Volání bez anotace se hlásí jako neověřené jen tehdy, když dostane ukazatel do lokální paměti.
+
+## Ukazatele na pole
+
+`&` znamená totéž co v Odinu. `^` se ale píše vždy, takže `state.arena` v Odinu je tady `state^.arena`.
+
+```odin
+State :: struct {
+	arena:     virtual.Arena, // aréna je součástí struktury
+	allocator: mem.Allocator, // ukazuje na arénu, která je někde jinde
+}
+
+get_allocator :: proc(state: ^State) -> mem.Allocator {
+	return state.allocator
+}
+
+get_arena :: proc(state: ^State) -> ^virtual.Arena {
+	return &state.arena
+}
+
+free_allocator :: proc(state: ^State) {
+	free_all(state.allocator)
+}
+
+destroy_arena :: proc(state: ^State) {
+	virtual.arena_destroy(&state.arena)
+}
+```
+
+```
+app.get_allocator         return <- state^.allocator
+app.get_arena             return <- &state^.arena
+app.free_allocator        free state^.allocator
+app.destroy_arena         free &state^.arena
+```
+
+- `state^.allocator` je to, co je v poli uložené, takže výsledek `get_allocator` ukazuje na arénu, na kterou vede
+  alokátor.
+- `&state^.arena` je adresa pole, takže výsledek `get_arena` ukazuje dovnitř `state`. Bez `&` by výsledek ukazoval jen
+  tam, kam ukazatele uložené v aréně, a vrácení `get_arena(&state)` pro lokální `state` by se nenahlásilo.

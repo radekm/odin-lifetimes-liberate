@@ -36,6 +36,8 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
 - Each variable has a set of variables whose memory can be reached through it. Memory allocated from an arena belongs to
   the variable of the arena.
 - An allocator is an ordinary value, so `new(T, a)` reaches whatever `a` reaches.
+- Fields of a structure are distinguished, but only the outermost ones: `a.b.c` and `a.b.d` are the same. Fields which
+  may overlap are not distinguished, for example in `#raw_union` or after a pointer is cast to a different structure.
 - The sets only grow, and the procedure is walked until they stop growing. The order of statements doesn't matter and
   no control flow graph is needed.
 - An arena is freed at the end of the block with `defer free_all(a)`, or with `free_all(a)` as the last statement. Only
@@ -52,9 +54,9 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
   a `when` block counts as the middle, and so does freeing followed by `break` or `continue`.
 - Freeing `context.allocator`, `context.temp_allocator` or a global arena is unverified.
 - Procedures from other packages need annotations, their bodies are not checked.
-- Fields of a structure are not distinguished. A pointer stored in one field may be found in another one, so structures
-  which refer to many things can cause false errors.
-- The first two dereferences of a parameter are distinguished, all deeper ones are considered the same.
+- The first two dereferences of a parameter are distinguished, all deeper ones are considered the same, including
+  fields.
+- All values of one arena are considered the same variable, so the same field of different values isn't distinguished.
 - `free` and `delete` of single allocations are ignored, and so is memory which a growing array or map leaves behind.
 - Annotations are trusted, they are not checked against bodies of procedures.
 - A slice made for variadic arguments is assumed not to be kept by the called procedure.
