@@ -71,7 +71,7 @@ dynamic_arrays :: proc(names: []string) -> [dynamic]string {
 
 	unknown_allocator: [dynamic]string
 	append(&unknown_allocator, "x")
-	append(&unknown_allocator, inside[0]) // UNVERIFIED
+	append(&unknown_allocator, inside[0]) // ERROR
 	if len(outside) == 0 {
 		return inside // ERROR
 	}
@@ -89,7 +89,7 @@ maps :: proc() {
 	outside["y"] = 1
 	outside[s] = 1 // ERROR
 	zero: map[string]int
-	zero[s] = 1 // UNVERIFIED
+	zero[s] = 1 // ERROR
 	for key, value in inside {
 		outside[key] = len(value) // ERROR
 	}
@@ -165,7 +165,7 @@ calls :: proc(callback: proc(n: ^Node)) {
 	wrong_name(n) // UNVERIFIED
 	hidden := int(uintptr(n)) // UNVERIFIED
 	fmt.println(hidden)
-	context.allocator = a // UNVERIFIED
+	context.allocator = a
 }
 
 spread :: proc(out: ^[dynamic]byte, loc := #caller_location) {

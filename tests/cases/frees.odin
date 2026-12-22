@@ -304,5 +304,5 @@ default_allocator :: proc(allocator := context.allocator) {
 }
 
 calls_default :: proc() {
-	default_allocator() // UNVERIFIED
+	default_allocator()
 }

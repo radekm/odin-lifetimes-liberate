@@ -6,6 +6,7 @@ import "core:odin/ast"
 import "core:odin/tokenizer"
 import tool_format "core:odin/tool-format"
 import "core:path/filepath"
+import "core:slice"
 import "core:strconv"
 import "core:strings"
 
@@ -19,8 +20,16 @@ Ref :: struct {
 // A set used as a place is made of pointers to the place, their `field` is empty.
 Set :: [dynamic]Ref
 
-// Stands for all memory which outlives the procedure and isn't reached by parameters: globals and `context`.
+// Stands for all memory which outlives the procedure and isn't reached by parameters: globals.
 OUTSIDE :: 0
+
+// Fields of `context` which can contain pointers. `context` is a parameter passed by value. Its changes last until the
+// end of the block, so every change makes a new variable and what `context` contains depends only on the place in code.
+CONTEXT_FIELDS :: [?]string{"allocator", "temp_allocator", "logger", "random_generator", "user_ptr", "_internal"}
+CONTEXT_TYPE :: "struct {allocator: Allocator, temp_allocator: Allocator, assertion_failure_proc: Assertion_Failure_Proc, logger: Logger, random_generator: Random_Generator, user_ptr: rawptr, user_index: int, _internal: rawptr}"
+
+// `Ref.target` of memory in `OUTSIDE` returned by procedures which aren't understood. It may live shorter.
+UNKNOWN :: "?"
 
 // Memory behind this many dereferences of a parameter and more is considered the same, including its fields.
 PARAM_DEPTH :: 3
@@ -39,8 +48,11 @@ Var :: struct {
 	contents:          Path, // how the caller gets what was in this memory from the beginning, empty when nothing
 	is_mixed:          bool, // accessed as different types, so its fields can't be distinguished
 	is_ref:            bool, // `&v` in `for &v in xs`, `reach` is then where the variable itself is stored
-	unknown_allocator: bool, // a dynamic array or map which may pick `context.allocator` when it grows
+	unknown_allocator: bool, // contains a dynamic array or map which may pick `context.allocator` when it grows
+	known_allocators:  [dynamic]string, // fields with dynamic arrays or maps which were given an allocator explicitly
 	frees:             [dynamic]Free,
+	guarded:           Set, // for memory allocated under a guard, what the guarded allocator reached before
+	excluded:          Set, // the guard is ignored when the guarded allocator is one of these
 }
 
 Free :: struct {
@@ -63,6 +75,7 @@ Exit :: struct {
 Block :: struct {
 	parent: int,
 	end:    tokenizer.Pos,
+	ctx:    int, // index of the variable for the current `context`
 }
 
 Phase :: enum {
@@ -94,6 +107,7 @@ Checker :: struct {
 	tail:         []^ast.Stmt, // calls and `return` ending the current block or `deferred`, only they can release arenas
 	freeing:      map[^ast.Call_Expr]bool, // calls which release an arena
 	is_unchecked: bool, // already reported
+	is_main:      bool, // there's no caller to report problems
 }
 
 // Fills `procedure.summary` and `procedure.diagnostics`, once per pass.
@@ -116,12 +130,21 @@ check_proc :: proc(p: ^Program, procedure: ^Procedure) {
 		file      = procedure.file,
 		lit       = lit,
 		block     = BODY_BLOCK,
+		is_main   = lit == p.main,
 	}
 	c := &checker
 	append(&c.blocks, Block{parent = -1}, Block{parent = OUTSIDE_BLOCK, end = lit.body.end})
 	append(&c.vars, Var{name = "memory outside of the procedure", source = OUTSIDE_NAME})
 	add(&c.vars[OUTSIDE].reach, {{var = OUTSIDE}})
 
+	context_id := len(c.vars)
+	append(&c.vars, Var{name = "`context`", type = CONTEXT_TYPE, block = BODY_BLOCK, death = BODY_BLOCK})
+	c.vars[context_id].contents = make_path(c, "context")
+	context_values: Set
+	for field in CONTEXT_FIELDS {
+		add(&context_values, put_in_field(load(c, one({var = context_id, target = field})), field)[:])
+	}
+	c.vars[context_id].reach, c.vars[context_id].contents = context_values, ""
 	named_results: [dynamic]int
 	if results := lit.type.results; results != nil {
 		types: [dynamic]string
@@ -147,7 +170,10 @@ check_proc :: proc(p: ^Program, procedure: ^Procedure) {
 		c.results = make([]Set, len(types))
 	}
 
+	c.blocks[BODY_BLOCK].ctx = context_id
 	walk_body :: proc(c: ^Checker) {
+		context_id := c.blocks[BODY_BLOCK].ctx
+		defer c.blocks[BODY_BLOCK].ctx = context_id // the next walk starts with the original one
 		if body, ok := c.lit.body.derived.(^ast.Block_Stmt); ok {
 			walk_stmts(c, body.stmts)
 		} else {
@@ -202,9 +228,82 @@ make_path :: proc(c: ^Checker, parts: ..string) -> Path {
 	return Path(path)
 }
 
+one :: proc(ref: Ref) -> (set: Set) {
+	append(&set, ref)
+	return
+}
+
+// Pointers stored in `field` of the current `context`.
+load_context :: proc(c: ^Checker, field: string) -> Set {
+	return load(c, one({var = c.blocks[c.block].ctx, target = field}))
+}
+
+// Changes `field` of `context`, or all of them when it's empty, for the rest of the current block. `node` identifies
+// the change.
+change_context :: proc(c: ^Checker, node: ^ast.Node, field: string, values: Set, keep_old := false) {
+	id, found := c.temp_ids[node]
+	if !found {
+		id = len(c.vars)
+		c.temp_ids[node] = id
+		append(&c.vars, Var{name = "`context`", type = CONTEXT_TYPE, block = c.block, death = c.block})
+	}
+	all: Set
+	for old in c.vars[c.blocks[c.block].ctx].reach {
+		if field != "" && (old.field != field || keep_old) {
+			add(&all, {old})
+		}
+	}
+	for value in values {
+		if field != "" {
+			add(&all, {{field, value.var, value.target}})
+		} else if value.field != "" {
+			add(&all, {value})
+		} else {
+			for name in CONTEXT_FIELDS {
+				add(&all, {{name, value.var, value.target}})
+			}
+		}
+	}
+	if add(&c.vars[id].reach, all[:]) {
+		c.changed = true
+	}
+	c.blocks[c.block].ctx = id
+}
+
+// `values` are allocators. When one of them is the arena guarded by the closest guards, its new memory belongs to the
+// guard. Callers have to check that the others are different arenas.
+check_guards :: proc(c: ^Checker, values: Set) -> (result: Set) {
+	temps := load_context(c, "temp_allocator")
+	next_value: for value in values {
+		for temp in temps {
+			guard := c.vars[temp.var]
+			for old in guard.guarded {
+				if old.var != OUTSIDE && old.var == value.var && old.target == value.target {
+					add(&result, {{value.field, temp.var, temp.target}})
+					continue next_value
+				}
+			}
+			other := source_of(c, value)
+			if value.var == OUTSIDE || other == "" || contains_var(guard.excluded, value.var) {
+				continue
+			}
+			for old in guard.guarded {
+				if source := source_of(c, old); source != "" && old.var != OUTSIDE {
+					extend_summary(c, &c.procedure.summary.aliases, Guarded_Alias{source, other})
+				}
+			}
+		}
+		add(&result, {value})
+	}
+	return
+}
+
 // How the caller gets the same pointer, empty for pointers to variables of this procedure.
 source_of :: proc(c: ^Checker, ref: Ref) -> Path {
 	source := c.vars[ref.var].source
+	if ref.var == OUTSIDE && ref.target == UNKNOWN {
+		return UNKNOWN_NAME
+	}
 	if source == "" || ref.target == "" {
 		return source
 	}
@@ -280,7 +379,7 @@ add :: proc(set: ^Set, items: []Ref) -> (changed: bool) {
 
 is_local :: proc(c: ^Checker, set: Set) -> bool {
 	for item in set {
-		if c.vars[item.var].source == "" {
+		if c.vars[item.var].source == "" || c.is_main && len(c.vars[item.var].frees) > 0 {
 			return true
 		}
 	}
@@ -322,7 +421,9 @@ load :: proc(c: ^Checker, places: Set) -> (values: Set) {
 		var := c.vars[place.var]
 		field := "" if var.is_mixed else place.target
 		for value in var.reach {
-			if field == "" && !var.is_mixed {
+			if place.var == OUTSIDE {
+				add(&values, {{"", OUTSIDE, place.target}})
+			} else if field == "" && !var.is_mixed {
 				add(&values, {value})
 			} else if var.is_mixed || value.field == field || value.field == "" {
 				add(&values, {{"", value.var, value.target}})
@@ -355,8 +456,23 @@ load :: proc(c: ^Checker, places: Set) -> (values: Set) {
 				contents = source if is_deep else make_path(c, string(source), "^"),
 				is_mixed = is_deep,
 			}
-			if t := resolve_type(c.p, var.type); field == "" && strings.has_prefix(t, "^") {
+			type := var.type
+			if field != "" {
+				fields, _, _ := struct_fields(c.p, var.type)
+				type = ""
+				for candidate in fields {
+					if candidate.name == field {
+						type = candidate.type
+					}
+				}
+			}
+			if t := resolve_type(c.p, type); is_allocator(type) {
+				// Newly allocated memory is empty and what the caller has allocated is reached by other parameters.
+				memory.is_mixed, memory.contents = true, ""
+			} else if strings.has_prefix(t, "^") {
 				memory.type = t[1:]
+			} else if element := element_type(c.p, t); element != "" && !has_pointers(c.p, element) {
+				memory.contents = ""
 			}
 			append(&c.vars, memory)
 		}
@@ -485,6 +601,13 @@ store :: proc(c: ^Checker, places, values: Set, type: string, pos: tokenizer.Pos
 				continue
 			}
 		}
+		if place.var == OUTSIDE && place.target == UNKNOWN {
+			if c.phase == .Report && !can_store(c, place, values, pos) {
+				report(c, .Unverified, pos, "it's not known how long the changed memory lives")
+			}
+			pass_unverified(c, values, pos, "it's not known how long the changed memory lives")
+			continue
+		}
 		good := check_lifetimes(c, place, type if type != "" || place.target != "" else var.type, values, pos)
 		if place.var == OUTSIDE {
 			for value in good {
@@ -510,7 +633,8 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
                         returned := false) -> (good: Set) {
 	for value in values {
 		from_caller := c.vars[value.var].source != ""
-		if value.var == OUTSIDE || from_caller && c.vars[holder.var].source != "" && !returned {
+		if value.var == OUTSIDE ||
+		   from_caller && c.vars[holder.var].source != "" && holder.var != OUTSIDE && !returned && !c.is_main {
 			add(&good, {value}) // the caller knows more, it checks the same when it uses the summary
 			continue
 		}
@@ -583,6 +707,67 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
 		}
 	}
 	return
+}
+
+// Like `check_lifetimes`, but reports nothing.
+can_store :: proc(c: ^Checker, holder: Ref, values: Set, pos: tokenizer.Pos) -> bool {
+	phase := c.phase
+	c.phase = .Flow
+	good := check_lifetimes(c, holder, "", values, pos)
+	c.phase = phase
+	return len(good) == len(values)
+}
+
+// `elements` are going to be stored in dynamic arrays or maps in `places`. They use `allocator` when they don't
+// have an allocator yet.
+grow :: proc(c: ^Checker, places, allocator, elements: Set, name: string, pos: tokenizer.Pos) {
+	memory := check_guards(c, allocator)
+	for place in places {
+		var := c.vars[place.var]
+		// Memory of an arena can contain more arrays, each may use a different allocator.
+		is_single := place.target == "" && is_growing(c.p, var.type)
+		fields, _, _ := struct_fields(c.p, var.type)
+		for field in fields {
+			is_single ||= field.name == place.target
+		}
+		is_empty := var.source == ""
+		for value in load(c, one(place)) {
+			is_empty &&= contains_var(memory, value.var)
+		}
+		is_known := is_single && slice.contains(var.known_allocators[:], place.target)
+		if is_known || is_single && !is_empty && !var.unknown_allocator && var.source == "" {
+			continue
+		}
+		if is_empty {
+			store(c, one(place), memory, "", pos)
+			continue
+		}
+		is_ok := can_store(c, place, memory, pos)
+		for ref in memory {
+			is_ok &&= can_store(c, ref, elements, pos)
+		}
+		if !is_ok {
+			report(c, .Unverified, pos, "the allocator used by `%s` is not known", name)
+			continue
+		}
+		if var.source == "" {
+			store(c, one(place), memory, "", pos)
+			continue
+		}
+		if place.var == OUTSIDE && place.target == UNKNOWN {
+			pass_unverified(c, memory, pos, "it's not known how long the changed memory lives")
+			continue
+		}
+		for ref in memory {
+			if source := source_of(c, ref); source != "" && ref.var != OUTSIDE {
+				path := make_path(c, string(var.source), "^")
+				if place.target != "" {
+					path = make_path(c, string(path), ".", place.target)
+				}
+				extend_summary(c, &c.procedure.summary.growths, Growth{path, source})
+			}
+		}
+	}
 }
 
 // Whether `ref` may point to memory of the arena released by `free` of the variable `var`.
@@ -665,6 +850,7 @@ enter_block :: proc(c: ^Checker, node: ^ast.Node) -> (previous: int) {
 		c.block_ids[node] = id
 		append(&c.blocks, Block{parent = c.block, end = node.end})
 	}
+	c.blocks[id].ctx = c.blocks[c.block].ctx
 	c.block = id
 	return
 }
@@ -702,7 +888,7 @@ type_of :: proc(c: ^Checker, e: ^ast.Expr) -> string {
 			return type
 		}
 	case ^ast.Implicit:
-		return "Context"
+		return CONTEXT_TYPE
 	case ^ast.Selector_Expr:
 		return type_of(c, n.field)
 	case ^ast.Paren_Expr:
@@ -761,8 +947,7 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 		return place_of(c, n.expr)
 
 	case ^ast.Implicit:
-		add(&place, {{var = OUTSIDE}})
-		return
+		return one({var = c.blocks[c.block].ctx})
 
 	case ^ast.Deref_Expr:
 		return put_in_field(eval(c, n.expr), "")
@@ -803,7 +988,7 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 		} else {
 			place = place_of(c, n.expr)
 		}
-		if t == "Context" || t == "any" || entity == nil && t != "" { // swizzling
+		if t == "any" || entity == nil && t != "" { // swizzling
 			return
 		}
 		if exact, ok := find_field(c, place, type_name, n.field.name, ""); ok {
@@ -887,6 +1072,9 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		}
 	}
 	values = eval_unconverted(c, e, type, expected)
+	if is_allocator(type) {
+		return check_guards(c, values)
+	}
 	if type != "" && !has_pointers(c.p, type) {
 		return nil
 	}
@@ -1029,8 +1217,9 @@ eval_unconverted :: proc(c: ^Checker, e: ^ast.Expr, type, expected: string) -> (
 		if strings.has_prefix(resolved, "[]") {
 			values = temporary(c, n, values)
 		} else if is_growing(c.p, t) {
-			unverified(c, values, n.pos, "the literal allocates from `context.allocator`")
-			add(&values, {{var = OUTSIDE}})
+			memory := check_guards(c, load_context(c, "allocator"))
+			store(c, memory, values, "", n.pos)
+			values = memory
 		} else if t == "" {
 			report(c, .Unverified, n.pos, "the type of the literal is not known")
 		}
@@ -1092,6 +1281,7 @@ eval_unconverted :: proc(c: ^Checker, e: ^ast.Expr, type, expected: string) -> (
 		for arg in n.call.args {
 			add(&values, eval(c, arg)[:])
 		}
+		add(&values, c.vars[c.blocks[c.block].ctx].reach[:])
 		unverified(c, values, n.pos, "calls with `->` are not supported")
 		values = nil
 		add(&values, {{var = OUTSIDE}})
@@ -1155,7 +1345,16 @@ eval_multi :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> []Set {
 
 	case ^ast.Call_Expr:
 		if !is_type_expr(c, n.expr) {
-			return eval_call(c, n)
+			results := eval_call(c, n)
+			types, _ := result_types(c.p, type_of(c, n.expr))
+			for type, i in types[:min(len(types), len(results))] {
+				if is_allocator(type) {
+					results[i] = check_guards(c, results[i])
+				} else if !has_pointers(c.p, type) {
+					results[i] = nil
+				}
+			}
+			return results
 		}
 	}
 	results := make([]Set, 1)
@@ -1345,10 +1544,17 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 	}
 	for &param in params {
 		if !param.passed && param.default != nil &&
-		   strings.has_prefix(source_text(callee_file, param.default), "context") {
-			add(&param.values, {{var = OUTSIDE}})
+		   strings.has_prefix(source_text(callee_file, param.default), "context.") {
+			param.values = load_context(c, source_text(callee_file, param.default)[len("context."):])
+			if strings.has_suffix(source_text(callee_file, param.default), "allocator") {
+				param.values = check_guards(c, param.values)
+			}
 		}
 	}
+	context_values := c.vars[c.blocks[c.block].ctx].reach
+	append(&params, Param{name = "context", values = context_values})
+	append(&params, Param{name = OUTSIDE_NAME, values = one({var = OUTSIDE})})
+	append(&params, Param{name = UNKNOWN_NAME, values = one({var = OUTSIDE, target = UNKNOWN})})
 
 	key := ""
 	if entity != nil && entity.kind == .Procedure && entity.file >= 0 {
@@ -1381,8 +1587,14 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		} else {
 			unverified(c, everything, call.pos, "it's not known which procedure `%s` calls", callee_text)
 		}
+		// Only Odin's own calling convention passes `context`.
+		has_context := !strings.has_prefix(callee_type, "proc \"") || strings.has_prefix(callee_type, "proc \"odin")
+		if has_context && !is_local(c, everything) {
+			unverified(c, context_values, call.pos, "`%s` has no annotation and gets `context`",
+			           key if key != "" else callee_text)
+		}
 		for &result in results {
-			add(&result, {{var = OUTSIDE}})
+			add(&result, {{var = OUTSIDE, target = UNKNOWN}})
 		}
 		return
 	}
@@ -1394,6 +1606,13 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			}
 		}
 		return nil
+	}
+
+	// The parameter must exist.
+	follow_path :: proc(c: ^Checker, params: []Param, path: Path) -> Set {
+		name, operations, is_address := split_path(path)
+		values, places := follow(c, find_param(params, name).values, operations)
+		return places if is_address else values
 	}
 
 	Result :: struct {
@@ -1421,29 +1640,54 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 	}
 	followed: map[Path]Followed
 
+	sources := make([]Set, len(annotation.flows))
+	for flow, i in annotation.flows {
+		name, operations, is_address := split_path(flow.src)
+		if name == NO_POINTERS {
+			continue
+		}
+		param := find_param(params[:], name)
+		if param == nil {
+			report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, name)
+			continue
+		}
+		if flow.src not_in followed {
+			values, places := follow(c, param.values, operations)
+			followed[flow.src] = {values, places}
+		}
+		sources[i] = followed[flow.src].places if is_address else followed[flow.src].values
+	}
+
+	for growth in annotation.growths {
+		name, operations, _ := split_path(growth.path)
+		param := find_param(params[:], name)
+		if param == nil || !strings.contains_rune(operations, '^') {
+			report(c, .Unverified, call.pos, "annotation of `%s` has wrong path `%s`", key, growth.path)
+			continue
+		}
+		elements: Set
+		for flow, i in annotation.flows {
+			if strings.has_prefix(string(flow.dst), string(growth.path)) && len(flow.dst) > len(growth.path) &&
+			   flow.dst[len(growth.path)] == '^' {
+				add(&elements, sources[i][:])
+			}
+		}
+		_, places := follow(c, param.values, operations)
+		label := string(growth.path)
+		if annotated && param.arg != nil {
+			label = source_text(c.file, param.arg)
+		}
+		grow(c, places, follow_path(c, params[:], growth.allocator), elements, label, call.pos)
+	}
+
 	// Results have to be known before anything is stored to the memory they point to.
 	for stores in ([]bool{false, true}) {
-		for flow in annotation.flows {
+		for flow, flow_index in annotation.flows {
 			dst_name, dst_operations, _ := split_path(flow.dst)
 			if stores != strings.contains_rune(dst_operations, '^') {
 				continue
 			}
-			src_name, src_operations, is_address := split_path(flow.src)
-			values: Set
-			if src_name == NO_POINTERS {
-				// nothing
-			} else if src_name == OUTSIDE_NAME || src_name == "context" {
-				add(&values, {{var = OUTSIDE}})
-			} else if param := find_param(params[:], src_name); param != nil {
-				if flow.src not_in followed {
-					src_values, src_places := follow(c, param.values, src_operations)
-					followed[flow.src] = {src_values, src_places}
-				}
-				values = followed[flow.src].places if is_address else followed[flow.src].values
-			} else {
-				report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, src_name)
-			}
-
+			values := sources[flow_index]
 			result_index, is_result := 0, dst_name == "return"
 			if strings.has_prefix(dst_name, "return.") {
 				result_index, is_result = strconv.parse_int(dst_name[len("return."):], 10)
@@ -1464,16 +1708,8 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 					continue
 				}
 				start = results[result_index]
-			} else if dst_name == OUTSIDE_NAME && stores {
-				add(&start, {{var = OUTSIDE}})
 			} else if param := find_param(params[:], dst_name); param != nil && stores {
 				start = param.values
-				is_element := strings.has_prefix(dst_operations, "^^") && !strings.contains_rune(dst_operations[2:], '^')
-				if is_element && param.arg != nil && !has_known_allocator(c, param.arg) &&
-				   (param.type == "" || is_growing(c.p, strings.trim_prefix(param.type, "^"))) {
-					unverified(c, values, call.pos, "the allocator used by `%s` is not known",
-					           source_text(c.file, param.arg))
-				}
 			} else {
 				report(c, .Unverified, call.pos, "annotation of `%s` has wrong destination `%s`", key, flow.dst)
 				continue
@@ -1488,17 +1724,122 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 
 	if annotated {
 		for result, i in declared {
-			if !result.mentioned && has_pointers(c.p, result.type) {
+			is_guard := i == 0 && slice.contains(annotation.guards[:], "return")
+			if !result.mentioned && !is_guard && has_pointers(c.p, result.type) {
 				unverified(c, everything, call.pos, "annotation of `%s` doesn't say where result %d points to", key, i)
 			}
 		}
 	}
 
+	if inferred {
+		for attribute in entity.attributes {
+			if strings.has_prefix(attribute.name, "deferred_") {
+				report(c, .Unverified, call.pos, "`%s` defers another procedure, which is not supported", key)
+			}
+		}
+	}
+
+	for path in annotation.guards {
+		if path != "context.temp_allocator" && (path != "return" || len(results) == 0) {
+			report(c, .Unverified, call.pos, "annotation of `%s` can't guard `%s`", key, path)
+			continue
+		}
+		// `ignore = allocator == context.temp_allocator`
+		excluded: Set
+		exclude :: proc(c: ^Checker, excluded: ^Set, e: ^ast.Expr) {
+			binary := ast.unparen_expr(e).derived_expr.(^ast.Binary_Expr) or_else nil
+			if binary == nil {
+				return
+			}
+			#partial switch binary.op.kind {
+			case .Cmp_Or:
+				exclude(c, excluded, binary.left)
+				exclude(c, excluded, binary.right)
+			case .Cmp_Eq:
+				left, right := source_text(c.file, binary.left), source_text(c.file, binary.right)
+				if left == "context.temp_allocator" {
+					add(excluded, eval(c, binary.right)[:])
+				} else if right == "context.temp_allocator" {
+					add(excluded, eval(c, binary.left)[:])
+				}
+			}
+		}
+		for param in params {
+			if param.arg != nil {
+				exclude(c, &excluded, param.arg)
+			}
+		}
+		guarded: Set
+		if path != "return" {
+			guarded = load_context(c, "temp_allocator")
+			is_ignored := false
+			for ref in guarded {
+				is_ignored ||= contains_var(excluded, ref.var)
+			}
+			if is_ignored {
+				continue
+			}
+			// An outer guard can release the memory even when this one is ignored.
+			for ref in load_context(c, "temp_allocator") {
+				outer := c.vars[ref.var]
+				if len(outer.guarded) == 0 {
+					continue
+				}
+				add(&guarded, outer.guarded[:])
+				both: Set
+				for item in excluded {
+					if contains_var(outer.excluded, item.var) {
+						add(&both, {item})
+					}
+				}
+				excluded = both
+			}
+		}
+		id, found := c.temp_ids[call]
+		if !found {
+			id = len(c.vars)
+			c.temp_ids[call] = id
+			var := Var{name = "temporary memory", block = c.block, death = c.block}
+			append(&var.frees, Free {
+				block    = c.block,
+				from     = c.block,
+				pos      = call.pos,
+				end      = call.end.offset,
+				deferred = true,
+				sure     = true,
+			})
+			append(&c.vars, var)
+			c.changed = true
+		}
+		add(&c.vars[id].guarded, guarded[:])
+		c.vars[id].excluded = excluded
+		if path == "return" {
+			results[0] = one({var = id})
+		} else {
+			change_context(c, call.expr, "temp_allocator", one({var = id}))
+		}
+	}
+
+	for alias in annotation.aliases {
+		for temp in follow_path(c, params[:], alias.temp) {
+			for other in follow_path(c, params[:], alias.other) {
+				if temp.var == OUTSIDE || other.var == OUTSIDE {
+					continue
+				}
+				temp_source, other_source := source_of(c, temp), source_of(c, other)
+				if temp.var == other.var && (temp.target == other.target || temp.target == "" || other.target == "") {
+					report(c, .Unverified, call.pos, "`%s` frees temporary memory and `%s` may be the same arena", key,
+					       alias.other)
+				} else if temp_source != "" && other_source != "" {
+					extend_summary(c, &c.procedure.summary.aliases, Guarded_Alias{temp_source, other_source})
+				}
+			}
+		}
+	}
+
 	for item in annotation.unverified {
-		name, operations, is_address := split_path(item.path)
-		found_values, places := follow(c, find_param(params[:], name).values, operations)
 		values: Set
-		for value in places if is_address else found_values {
+		for value in follow_path(c, params[:], item.path) {
 			// The slice made for variadic arguments is assumed not to be kept.
 			if id, found := c.temp_ids[call]; found && id == value.var {
 				add(&values, c.vars[id].reach[:])
@@ -1514,7 +1855,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 	}
 
 	for freed in annotation.frees {
-		name, operations, is_address := split_path(freed.path)
+		name, operations, _ := split_path(freed.path)
 		param := find_param(params[:], name)
 		if param == nil {
 			report(c, .Unverified, call.pos, "annotation of `%s` uses unknown parameter `%s`", key, name)
@@ -1524,12 +1865,14 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			c.freeing[call] = true
 			c.changed = true
 		}
-		values, places := follow(c, param.values, operations)
-		if is_address {
-			values = places
-		}
+		values := follow_path(c, params[:], freed.path)
 		if contains_var(values, OUTSIDE) || len(values) == 0 {
 			report(c, .Unverified, call.pos, "the freed arena is neither a local variable nor a parameter")
+		}
+		for value in values {
+			if len(c.vars[value.var].guarded) > 0 {
+				report(c, .Unverified, call.pos, "the freed arena is guarded, older temporary memory is lost too")
+			}
 		}
 
 		is_last, returns := false, false
@@ -1542,7 +1885,11 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			}
 		}
 		if !is_last {
-			unverified(c, values, call.pos, "arenas can be freed only at the end of a block or `defer`")
+			text := "arenas can be freed only at the end of a block or `defer`"
+			unverified(c, values, call.pos, "%s", text)
+			if c.is_main {
+				report(c, .Unverified, call.pos, "%s", text)
+			}
 			continue
 		}
 		free := Free {
@@ -1562,10 +1909,8 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 			}
 			var := &c.vars[value.var]
 			free.field = value.target
-			if var.source != "" && free.block != BODY_BLOCK {
-				memory: Set
-				add(&memory, {value})
-				unverified(c, memory, call.pos, "%s is freed before the end of the procedure", var.name)
+			if var.source != "" && free.block != BODY_BLOCK && !c.is_main {
+				unverified(c, one(value), call.pos, "%s is freed before the end of the procedure", var.name)
 			}
 			for &old in var.frees {
 				if old.end == free.end && old.field == free.field {
@@ -1579,28 +1924,6 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 		}
 	}
 	return
-}
-
-// Whether `e` is a dynamic array or map (or a pointer to it) which was created with an explicit allocator.
-has_known_allocator :: proc(c: ^Checker, e: ^ast.Expr) -> bool {
-	inner := ast.unparen_expr(e)
-	if unary, ok := inner.derived_expr.(^ast.Unary_Expr); ok && unary.op.kind == .And {
-		inner = ast.unparen_expr(unary.expr)
-	}
-	ident := inner.derived_expr.(^ast.Ident) or_return
-	entity := find_entity(c, ident.pos.offset)
-	if entity == nil {
-		return false
-	}
-	type := entity_type(c, entity)
-	if entity.kind == .Parameter && is_growing(c.p, strings.trim_prefix(type, "^")) {
-		return true // checked by the caller
-	}
-	if !is_growing(c.p, type) {
-		return false
-	}
-	var := c.vars[declare(c, entity)]
-	return !var.unknown_allocator && len(var.reach) > 0
 }
 
 walk_stmts :: proc(c: ^Checker, stmts: []^ast.Stmt) {
@@ -1655,18 +1978,18 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 	}
 
 	assign :: proc(c: ^Checker, place: Set, type: string, value: Set, e: ^ast.Expr, pos: tokenizer.Pos) {
-		if is_growing(c.p, type) {
+		if type == "" || has_pointers(c.p, type) {
 			is_call := false
 			if e != nil {
 				_, is_call = ast.strip_or_return_expr(e).derived_expr.(^ast.Call_Expr)
 			}
-			if !is_call {
-				for ref in place {
+			for ref in place {
+				if !is_call {
 					c.vars[ref.var].unknown_allocator = true
+				} else if is_growing(c.p, type) && !slice.contains(c.vars[ref.var].known_allocators[:], ref.target) {
+					append(&c.vars[ref.var].known_allocators, ref.target)
 				}
 			}
-		}
-		if type == "" || has_pointers(c.p, type) {
 			store(c, place, value, type, pos)
 		}
 	}
@@ -1727,25 +2050,39 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 			if index, ok := lhs.derived_expr.(^ast.Index_Expr); ok {
 				if strings.has_prefix(resolve_type(c.p, type_of(c, index.expr)), "map[") {
 					add(&values[i], eval(c, index.index)[:])
-					if !has_known_allocator(c, index.expr) {
-						unverified(c, values[i], n.pos, "the allocator used by `%s` is not known",
-						           source_text(c.file, index.expr))
-					}
+					grow(c, place_of(c, index.expr), load_context(c, "allocator"), values[i],
+					     source_text(c.file, index.expr), n.pos)
 					store(c, place_of(c, lhs), values[i], "", lhs.pos)
 					continue
 				}
 			}
-			place := place_of(c, lhs)
-			root := lhs
+			root, field, depth := lhs, "", 0
 			for {
 				selector := root.derived_expr.(^ast.Selector_Expr) or_break
-				root = selector.expr
+				root, field = selector.expr, selector.field.name
+				depth += 1
 			}
 			if _, is_context := root.derived_expr.(^ast.Implicit); is_context {
-				unverified(c, values[i], lhs.pos, "changes of `context` are not supported")
+				change_context(c, lhs, field, values[i], keep_old = depth > 1)
 				continue
 			}
-			assign(c, place, types[i], values[i], value, lhs.pos)
+			if selector, ok := lhs.derived_expr.(^ast.Selector_Expr); ok && selector.field.name == "allocator" {
+				if type := type_of(c, selector.expr); is_growing(c.p, strings.trim_prefix(type, "^")) {
+					// The memory it's going to allocate belongs to the allocator.
+					array := place_of(c, selector.expr)
+					if strings.has_prefix(type, "^") {
+						array = put_in_field(load(c, array), "")
+					}
+					for ref in array {
+						if !slice.contains(c.vars[ref.var].known_allocators[:], ref.target) {
+							append(&c.vars[ref.var].known_allocators, ref.target)
+						}
+					}
+					store(c, array, values[i], "", lhs.pos)
+					continue
+				}
+			}
+			assign(c, place_of(c, lhs), types[i], values[i], value, lhs.pos)
 		}
 
 	case ^ast.If_Stmt:
