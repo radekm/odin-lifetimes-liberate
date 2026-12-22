@@ -886,10 +886,15 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 			return
 		}
 	}
-	defer if type != "" && !has_pointers(c.p, type) {
-		values = nil
+	values = eval_unconverted(c, e, type, expected)
+	if type != "" && !has_pointers(c.p, type) {
+		return nil
 	}
+	return
+}
 
+// Used only by `eval`. `type` is the type of `e`, the result may contain pointers which don't fit into it.
+eval_unconverted :: proc(c: ^Checker, e: ^ast.Expr, type, expected: string) -> (values: Set) {
 	// Checks that a value read from `place` doesn't point to an arena which is already released.
 	check_freed :: proc(c: ^Checker, e: ^ast.Expr, type: string, place, values: Set) {
 		if c.phase != .Report || is_allocator(type) || type != "" && !has_pointers(c.p, type) {

@@ -241,3 +241,19 @@ wrong_name :: proc(n: ^Node) -> ^Node {
 
 unknown :: proc(n: ^Node) {
 }
+
+// The element is stored in the same arena as pointers, but it isn't one.
+integer_from_arena :: proc() -> Sized {
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
+	inside := new(Sized, a)
+	inside.link = new(int, a)
+	sizes := make([]int, 1, a)
+	return Sized{size = sizes[0]}
+}
+
+Sized :: struct {
+	link: ^int,
+	size: int,
+}
