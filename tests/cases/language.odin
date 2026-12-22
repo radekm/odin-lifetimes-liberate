@@ -173,6 +173,29 @@ spread :: proc(out: ^[dynamic]byte, loc := #caller_location) {
 	append(out, ..buffer[:2], loc = loc)
 }
 
+last: any
+
+conversion_to_any :: proc(out: ^[2]any) {
+	i: int
+	last = i // ERROR
+	out[0] = out[1]
+	kept: any = i
+	fmt.println(kept)
+	out[1] = kept // ERROR
+	last = transmute(any)Raw_Any{nil, int}
+	last = Raw_Any{kept.data, kept.id}.data // ERROR
+}
+
+Raw_Any :: struct {
+	data: rawptr,
+	id:   typeid,
+}
+
+ternary :: proc(cond: bool) -> ^int {
+	i: int
+	return nil if cond else &i // ERROR
+}
+
 temporaries :: proc(n: ^Node) {
 	n := n
 	if n == nil {

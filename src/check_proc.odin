@@ -383,7 +383,8 @@ type_of :: proc(c: ^Checker, e: ^ast.Expr) -> string {
 	case ^ast.Or_Else_Expr:
 		return type_of(c, n.x)
 	case ^ast.Ternary_If_Expr:
-		return type_of(c, n.x)
+		type := type_of(c, n.x)
+		return type_of(c, n.y) if strings.has_prefix(type, "untyped ") else type
 	case ^ast.Call_Expr:
 		if is_type_expr(c, n.expr) {
 			return source_text(c.file, ast.unparen_expr(n.expr))
@@ -444,7 +445,7 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 		} else {
 			place = place_of(c, n.expr)
 		}
-		is_direct := t == "Context" || entity == nil && t != "" // swizzling
+		is_direct := t == "Context" || t == "any" || entity == nil && t != "" // swizzling
 		if entity != nil && entity.file >= 0 && !is_direct {
 			// The type's definition isn't exported when its name isn't used, and it's abbreviated when it has many
 			// fields. But it's known where the field is declared.
@@ -503,6 +504,10 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		return
 	}
 	type := type_of(c, e)
+	if resolve_type(c.p, expected) == "any" && resolve_type(c.p, type) != "any" &&
+	   type != "" && !strings.has_prefix(type, "untyped ") {
+		return place_of(c, e) // the conversion takes a pointer
+	}
 	defer if type != "" && !has_pointers(c.p, type) {
 		values = nil
 	}
@@ -625,7 +630,7 @@ eval :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> (values: Set) {
 		}
 
 	case ^ast.Type_Cast:
-		values = eval(c, n.expr, type)
+		values = eval(c, n.expr, type if n.tok.kind != .Transmute else "")
 		check_cast(c, type, values, n.pos)
 
 	case ^ast.Auto_Cast:
