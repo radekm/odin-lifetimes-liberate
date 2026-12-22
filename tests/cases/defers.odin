@@ -63,7 +63,7 @@ conditional :: proc(cond: bool) {
 
 caller_memory :: proc(allocator := context.allocator) {
 	defer free_all(allocator)
-	defer free_all(context.temp_allocator) // UNVERIFIED
+	defer free_all(context.temp_allocator)
 }
 
 Item :: struct {

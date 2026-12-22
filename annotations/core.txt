@@ -12,17 +12,17 @@ base:runtime.make_dynamic_array_len_cap   return <- allocator
 base:runtime.make_map                     return <- allocator
 base:runtime.make_map_cap                 return <- allocator
 base:runtime.make_multi_pointer           return <- allocator
-base:runtime.append_elem                  array^^ <- arg
-base:runtime.append_elems                 array^^ <- args^
-base:runtime.append_elem_string
-base:runtime.append_string
-base:runtime.append_nothing_dynamic_array
-base:runtime.inject_at_elem               array^^ <- arg
-base:runtime.inject_at_elems              array^^ <- args^
-base:runtime.inject_at_elem_string
-base:runtime.assign_at_elem               array^^ <- arg
-base:runtime.assign_at_elems              array^^ <- args^
-base:runtime.assign_at_elem_string
+base:runtime.append_elem                  array^^ <- arg, grow array^
+base:runtime.append_elems                 array^^ <- args^, grow array^
+base:runtime.append_elem_string           grow array^
+base:runtime.append_string                grow array^
+base:runtime.append_nothing_dynamic_array grow array^
+base:runtime.inject_at_elem               array^^ <- arg, grow array^
+base:runtime.inject_at_elems              array^^ <- args^, grow array^
+base:runtime.inject_at_elem_string        grow array^
+base:runtime.assign_at_elem               array^^ <- arg, grow array^
+base:runtime.assign_at_elems              array^^ <- args^, grow array^
+base:runtime.assign_at_elem_string        grow array^
 base:runtime.append_fixed_capacity_elem   array^ <- arg
 base:runtime.append_fixed_capacity_elems  array^ <- args^
 base:runtime.append_fixed_capacity_string
@@ -35,9 +35,9 @@ base:runtime.ordered_remove_dynamic_array
 base:runtime.remove_range_dynamic_array
 base:runtime.clear_dynamic_array
 base:runtime.clear_map
-base:runtime.reserve_dynamic_array
-base:runtime.reserve_map
-base:runtime.resize_dynamic_array
+base:runtime.reserve_dynamic_array        grow array^
+base:runtime.reserve_map                  grow m^
+base:runtime.resize_dynamic_array         grow array^
 base:runtime.shrink_dynamic_array
 base:runtime.copy_slice                   dst^ <- src^
 base:runtime.copy_from_string
@@ -53,6 +53,12 @@ base:runtime.arena_allocator              return <- arena
 base:runtime.arena_init                   arena^ <- backing_allocator
 base:runtime.arena_free_all               free arena
 base:runtime.arena_destroy                free arena
+base:runtime.assert
+base:runtime.ensure
+base:runtime.panic
+base:runtime.unimplemented
+base:runtime.default_context              return <- {outside}
+base:runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD guard context.temp_allocator, return <- {}
 
 # core:mem
 core:mem.arena_allocator                  return <- arena
@@ -71,6 +77,9 @@ core:mem/virtual.arena_init_buffer        arena^ <- buffer
 core:mem/virtual.arena_free_all           free arena
 core:mem/virtual.arena_destroy            free arena
 
+# core:os
+core:os.TEMP_ALLOCATOR_GUARD              guard return
+
 # core:strings
 core:strings.clone                        return <- allocator
 core:strings.clone_from_bytes             return <- allocator
@@ -84,20 +93,30 @@ core:strings.replace_all                  return <- allocator, return <- s
 core:strings.to_lower                     return <- allocator
 core:strings.to_upper                     return <- allocator
 core:strings.trim                         return <- s
+core:strings.trim_left                    return <- s
+core:strings.trim_prefix                  return <- s
+core:strings.trim_right                   return <- s
 core:strings.trim_space                   return <- s
+core:strings.trim_suffix                  return <- s
 core:strings.contains
 core:strings.has_prefix
 core:strings.has_suffix
 core:strings.index
+core:strings.last_index_byte
+core:strings.last_index
+core:strings.index_byte
+core:strings.index_any
+core:strings.contains_rune
+core:strings.contains_any
 core:strings.builder_make_none            return <- allocator
 core:strings.builder_make_len             return <- allocator
 core:strings.builder_make_len_cap         return <- allocator
 core:strings.to_string                    return <- b
-core:strings.write_byte
-core:strings.write_bytes
-core:strings.write_int
-core:strings.write_rune
-core:strings.write_string
+core:strings.write_byte                   grow b^.buf
+core:strings.write_bytes                  grow b^.buf
+core:strings.write_int                    grow b^.buf
+core:strings.write_rune                   grow b^.buf
+core:strings.write_string                 grow b^.buf
 
 # core:fmt
 core:fmt.aprint                           return <- allocator

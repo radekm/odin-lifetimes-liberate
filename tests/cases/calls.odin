@@ -268,7 +268,7 @@ growing :: proc() -> ^Node {
 	n: Node
 	unknown_allocator: [dynamic]^Node
 	push_indirectly(&unknown_allocator, last)
-	push_indirectly(&unknown_allocator, &n) // UNVERIFIED
+	push_indirectly(&unknown_allocator, &n) // ERROR
 
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
@@ -286,7 +286,7 @@ add_item :: proc(parent, n: ^Node) {
 unknown_items :: proc() {
 	a, b: Node
 	add_item(last, last)
-	add_item(&a, &b) // UNVERIFIED
+	add_item(&a, &b) // ERROR
 }
 
 call_back :: proc(callback: proc(n: ^Node), n: ^Node) {

@@ -52,6 +52,7 @@ Program :: struct {
 	type_decls:  map[string]^tool_format.Entity, // of the same types
 	annotations: map[string]Annotation,
 	odin_root:   string,
+	main:        ^ast.Proc_Lit, // nil when the checked package has none
 	procs:       map[^ast.Proc_Lit]^Procedure, // those with a body in the checked package
 	paths:       strings.Intern,
 	pass:        int,
@@ -191,6 +192,10 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 		p.types["Allocator_Error"] = "enum u8 {}"
 	}
 
+	if "Context" not_in p.types {
+		p.types["Context"] = CONTEXT_TYPE // the same, `context` has no type name
+	}
+
 	procs: [dynamic]^Procedure
 	for &exported in p.semantics.exported {
 		file := load_file(p, p.semantics.files[exported.file])
@@ -220,6 +225,11 @@ check :: proc(target: string, annotation_files, flags: []string) -> (diagnostics
 		}
 		for decl in file.decls {
 			ast.walk(&visitor, decl)
+			if value_decl, is_value := decl.derived_stmt.(^ast.Value_Decl); is_value && len(value_decl.values) == 1 {
+				if source_text(file, value_decl.names[0]) == "main" {
+					p.main, _ = value_decl.values[0].derived_expr.(^ast.Proc_Lit)
+				}
+			}
 		}
 		for lit in collector.procs {
 			procedure := new_clone(Procedure{exported = &exported, file = file, lit = lit})
