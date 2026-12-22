@@ -25,9 +25,9 @@ run :: proc() -> ^Node {
 Hlášení jsou dvojího druhu:
 
 - `Error`: ukazatel může přežít paměť, na kterou ukazuje.
-- `Unverified`: nástroj kódu nerozumí nebo volaná procedura nemá ani tělo v kontrolovaném balíčku, ani
-  [anotaci](annotations.md). Nejistá hodnota se pak považuje za neškodnou, takže chyby, které by z ní plynuly, se
-  nehlásí. Když nejistá hodnota přišla z parametru, hlásí se u volajících, kteří předají lokální paměť.
+- `Unverified`: nástroj kódu nerozumí nebo volaná procedura nemá ani tělo, ani [anotaci](annotations.md). Nejistá
+  hodnota se pak považuje za neškodnou, takže chyby, které by z ní plynuly, se nehlásí. Když nejistá hodnota přišla z
+  parametru, hlásí se u volajících, kteří předají lokální paměť.
 
 Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) a 3 (kontrola nemohla proběhnout).
 
@@ -43,8 +43,11 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Aréna se uvolní na konci bloku, ve kterém je `defer free_all(a)`, nebo `free_all(a)` jako poslední příkaz. Za ním smí
   být jen `return` a další volání, která uvolňují arény. S blokem končí i lokální proměnné.
 - Když ve vnořeném bloku následuje `return`, aréna se uvolní na konci procedury.
-- Pro každou proceduru kontrolovaného balíčku se odvodí [anotace](annotations.md): kam tečou její parametry a které
-  z nich uvolní. Volající ji použijí stejně jako napsanou. Rekurzivní procedury se opakují, dokud se něco mění.
+- Pro každou proceduru kontrolovaného balíčku a každou, kterou volá v jiných balíčcích, se odvodí
+  [anotace](annotations.md): kam tečou její parametry a které z nich uvolní. Volající ji použijí stejně jako napsanou.
+  Rekurzivní procedury se opakují, dokud se něco mění.
+- Vypisují se jen problémy v kontrolovaném balíčku. Když je chyba nebo neověřený kód uvnitř závislosti, jsou neověřená
+  volání, která k němu vedou, a hlášení říká, kde je první problém. Umlčí ho napsaná anotace volané procedury.
 - `context` je skrytý parametr. Jeho změna platí do konce bloku, takže jeho obsah závisí jen na místě v kódu.
   `free_all(context.allocator)` a `free_all(context.temp_allocator)` se berou jako uvolnění kteréhokoli jiného parametru.
   `main` nemá volajícího, takže problémy s arénami, které uvolňuje, se hlásí přímo v ní.
@@ -64,7 +67,12 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Alokátor schovaný ve struktuře, která se pod guardem předá jiné proceduře, se s hlídaným alokátorem neporovnává.
 - Procedury s atributy `@(deferred_*)` jsou neověřené, kromě guardů popsaných [anotacemi](annotations.md).
 - Paměť vrácená neověřenou procedurou má neznámou životnost. Uložení ukazatelů do ní je neověřené.
-- Procedury z jiných balíčků potřebují anotace, jejich těla se nekontrolují.
+- Procedury bez těla, například z C, potřebují anotace.
+- Procedury z jiných balíčků, které mají víc než 100 toků, se považují za příliš složité a jejich volání jsou neověřená.
+  Stává se to hlavně v balíčcích s velkými rekurzivními procedurami, jako je `core:odin/parser`.
+- Typy se exportují beze jména balíčku. Když balíček používá dva různé typy stejného jména, nástroj nerozumí ani jednomu
+  a jejich pole nerozlišuje.
+- Závislosti v adresářích za symbolickými odkazy se neodvozují a potřebují anotace.
 - Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné, včetně polí.
 - Všechny hodnoty z jedné arény se považují za jednu proměnnou, takže se nerozliší stejné pole různých hodnot.
 - `free` a `delete` jednotlivých alokací se ignorují, stejně jako paměť, kterou po sobě nechá rostoucí pole nebo mapa.

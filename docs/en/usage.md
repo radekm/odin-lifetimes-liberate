@@ -25,7 +25,7 @@ run :: proc() -> ^Node {
 There are two kinds of messages:
 
 - `Error`: a pointer may outlive the memory it points to.
-- `Unverified`: the code isn't understood, or a called procedure has neither a body in the checked package nor an
+- `Unverified`: the code isn't understood, or a called procedure has neither a body nor an
   [annotation](annotations.md). The uncertain value is then assumed to be harmless, so errors which follow from it are
   not reported. When the uncertain value came from a parameter, it's reported in callers which pass local memory.
 
@@ -43,9 +43,12 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
 - An arena is freed at the end of the block with `defer free_all(a)`, or with `free_all(a)` as the last statement. Only
   `return` and other calls which free arenas may follow. Local variables end with their block too.
 - When `return` follows in a nested block, the arena is freed at the end of the procedure.
-- An [annotation](annotations.md) is inferred for each procedure of the checked package: where its parameters flow and
-  which of them it frees. Its callers use it like a written one. Recursive procedures are repeated until nothing
-  changes.
+- An [annotation](annotations.md) is inferred for each procedure of the checked package and for procedures it calls in
+  other packages: where its parameters flow and which of them it frees. Its callers use it like a written one.
+  Recursive procedures are repeated until nothing changes.
+- Only problems in the checked package are printed. When there's an error or unverified code inside of a dependency,
+  calls which lead to it are unverified and the message says where the first problem is. A written annotation of the
+  called procedure silences it.
 - `context` is a hidden parameter. Its change lasts until the end of the block, so what it contains depends only on the
   place in the code. `free_all(context.allocator)` and `free_all(context.temp_allocator)` are handled like freeing any
   other parameter. `main` has no caller, so problems with arenas which it frees are reported there.
@@ -66,7 +69,12 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
   one.
 - Procedures with `@(deferred_*)` attributes are unverified, except for guards described by [annotations](annotations.md).
 - Memory returned by an unverified procedure has an unknown lifetime. Storing pointers there is unverified.
-- Procedures from other packages need annotations, their bodies are not checked.
+- Procedures without a body, such as those from C, need annotations.
+- Procedures from other packages which have more than 100 flows are considered too complex and calls of them are
+  unverified. It happens mostly in packages with big recursive procedures such as `core:odin/parser`.
+- Types are exported without names of packages. When a package uses two different types of the same name, neither is
+  understood and their fields aren't distinguished.
+- Dependencies in directories behind symbolic links aren't inferred and need annotations.
 - The first two dereferences of a parameter are distinguished, all deeper ones are considered the same, including
   fields.
 - All values of one arena are considered the same variable, so the same field of different values isn't distinguished.
