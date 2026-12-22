@@ -4,8 +4,8 @@ Anotace popisuje, jak procedurou protékají ukazatele. Anotace pro `base` a `co
 [annotations/core.txt](../../annotations/core.txt) a jsou součástí programu. Další soubory se přidávají přepínačem
 `-annotations:<soubor>`, pozdější mají přednost.
 
-Procedury kontrolovaného balíčku anotace nepotřebují, odvodí se z těl. Napsaná anotace má přednost, takže může pomoct
-tam, kde nástroj tělu nerozumí.
+Procedury s tělem anotace nepotřebují, odvodí se, i když jsou z jiných balíčků. Napsaná anotace má přednost, takže může
+pomoct tam, kde nástroj tělu nerozumí.
 
 Na každém řádku je jedna procedura, `#` začíná komentář:
 

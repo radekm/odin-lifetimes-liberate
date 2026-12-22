@@ -4,7 +4,7 @@ An annotation says how pointers flow through a procedure. Annotations for `base`
 [annotations/core.txt](../../annotations/core.txt) and are built into the program. More files can be added with
 `-annotations:<file>`, later ones override earlier ones.
 
-Procedures of the checked package don't need annotations, they are inferred from bodies. A written annotation has
+Procedures with a body don't need annotations, they are inferred, even in other packages. A written annotation has
 precedence, so it can help where the body isn't understood.
 
 There is one procedure per line, `#` starts a comment:
