@@ -73,7 +73,8 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
 - Procedures from other packages which have more than 100 flows are considered too complex and calls of them are
   unverified. It happens mostly in packages with big recursive procedures such as `core:odin/parser`.
 - Types are exported without names of packages. When a package uses two different types of the same name, neither is
-  understood and their fields aren't distinguished.
+  understood. Their fields are distinguished only when they are accessed as `a.b` and no type of that name contains
+  `using`.
 - Dependencies in directories behind symbolic links aren't inferred and need annotations.
 - The first two dereferences of a parameter are distinguished, all deeper ones are considered the same, including
   fields.

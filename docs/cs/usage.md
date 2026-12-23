@@ -71,7 +71,7 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Procedury z jiných balíčků, které mají víc než 100 toků, se považují za příliš složité a jejich volání jsou neověřená.
   Stává se to hlavně v balíčcích s velkými rekurzivními procedurami, jako je `core:odin/parser`.
 - Typy se exportují beze jména balíčku. Když balíček používá dva různé typy stejného jména, nástroj nerozumí ani jednomu
-  a jejich pole nerozlišuje.
+  z nich. Jejich pole rozlišuje jen při přístupu `a.b`, a to jen když žádný typ toho jména neobsahuje `using`.
 - Závislosti v adresářích za symbolickými odkazy se neodvozují a potřebují anotace.
 - Rozlišují se první dvě dereference parametru, všechny hlubší se považují za stejné, včetně polí.
 - Všechny hodnoty z jedné arény se považují za jednu proměnnou, takže se nerozliší stejné pole různých hodnot.
