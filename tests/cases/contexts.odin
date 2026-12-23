@@ -2,6 +2,7 @@
 package main
 
 import "base:runtime"
+import "core:compress/deflate"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
@@ -387,4 +388,87 @@ embedded_growing :: proc() -> [dynamic]int {
 	xs: [dynamic]int
 	add_number(&holder, &xs)
 	return xs // ERROR
+}
+
+resizes_without_zeroing :: proc() {
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
+	xs := make([dynamic]u8, 0, 4, a)
+	non_zero_resize(&xs, 2)
+	non_zero_reserve(&xs, 8)
+	non_zero_append(&xs, 1)
+	non_zero_append(&xs, "text")
+}
+
+returns_resized_without_zeroing :: proc() -> [dynamic]u8 {
+	arena: virtual.Arena
+	context.allocator = virtual.arena_allocator(&arena)
+	defer free_all(context.allocator)
+	xs: [dynamic]u8
+	non_zero_resize(&xs, 2)
+	return xs // ERROR
+}
+
+returns_reserved_without_zeroing :: proc() -> [dynamic]u8 {
+	arena: virtual.Arena
+	context.allocator = virtual.arena_allocator(&arena)
+	defer free_all(context.allocator)
+	xs: [dynamic]u8
+	non_zero_reserve(&xs, 2)
+	return xs // ERROR
+}
+
+appends_local_without_zeroing :: proc(allocator: mem.Allocator) -> [dynamic]^int {
+	x: int
+	xs := make([dynamic]^int, allocator)
+	pointers := []^int{&x}
+	non_zero_append(&xs, &x) // ERROR
+	non_zero_append(&xs, ..pointers) // ERROR
+	return xs
+}
+
+interns_with_unknown_allocator :: proc(intern: ^strings.Intern) {
+	arena: virtual.Arena
+	context.allocator = virtual.arena_allocator(&arena)
+	defer free_all(context.allocator)
+	strings.intern_get(intern, "x") // UNVERIFIED
+}
+
+returns_lazy_intern :: proc() -> strings.Intern {
+	intern: strings.Intern
+	arena: virtual.Arena
+	context.allocator = virtual.arena_allocator(&arena)
+	defer free_all(context.allocator)
+	strings.intern_get(&intern, "x")
+	return intern // ERROR
+}
+
+returns_interned :: proc() -> string {
+	intern: strings.Intern
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
+	strings.intern_init(&intern, a, a)
+	text, _ := strings.intern_get(&intern, "x") // UNVERIFIED
+	return text // ERROR
+}
+
+returns_interned_cstring :: proc() -> cstring {
+	intern: strings.Intern
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
+	strings.intern_init(&intern, a, a)
+	text, _ := strings.intern_get_cstring(&intern, "x") // UNVERIFIED
+	return text // ERROR
+}
+
+returns_inflated :: proc(data: []u8) -> [dynamic]u8 {
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
+	output: [dynamic]u8
+	deflate.decompress_zlib(&output, data, allocator = a)
+	return output // ERROR
 }

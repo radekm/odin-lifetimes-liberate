@@ -17,6 +17,9 @@ base:runtime.append_elems                 array^^ <- args^, grow array^
 base:runtime.append_elem_string           grow array^
 base:runtime.append_string                grow array^
 base:runtime.append_nothing_dynamic_array grow array^
+base:runtime.non_zero_append_elem         array^^ <- arg, grow array^
+base:runtime.non_zero_append_elems        array^^ <- args^, grow array^
+base:runtime.non_zero_append_elem_string  grow array^
 base:runtime.inject_at_elem               array^^ <- arg, grow array^
 base:runtime.inject_at_elems              array^^ <- args^, grow array^
 base:runtime.inject_at_elem_string        grow array^
@@ -38,6 +41,8 @@ base:runtime.clear_map
 base:runtime.reserve_dynamic_array        grow array^
 base:runtime.reserve_map                  grow m^
 base:runtime.resize_dynamic_array         grow array^
+base:runtime.non_zero_reserve_dynamic_array grow array^
+base:runtime.non_zero_resize_dynamic_array grow array^
 base:runtime.shrink_dynamic_array
 base:runtime.copy_slice                   dst^ <- src^
 base:runtime.copy_from_string
@@ -59,6 +64,9 @@ base:runtime.panic
 base:runtime.unimplemented
 base:runtime.default_context              return <- {outside}
 base:runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD guard context.temp_allocator, return <- {}
+
+# core:compress/deflate
+core:compress/deflate.decompress_zlib_from_bytes output^ <- allocator, err <- {}
 
 # core:mem
 core:mem.arena_allocator                  return <- arena
@@ -86,6 +94,8 @@ core:strings.clone_from_bytes             return <- allocator
 core:strings.clone_from_cstring           return <- allocator
 core:strings.clone_to_cstring             return <- allocator
 core:strings.concatenate                  return <- allocator
+core:strings.intern_get                   str <- m^.allocator, m^.entries^ <- m^.allocator, grow m^.allocator, grow m^.entries
+core:strings.intern_get_cstring           str <- m^.allocator, m^.entries^ <- m^.allocator, grow m^.allocator, grow m^.entries
 core:strings.join                         return <- allocator
 core:strings.split                        return <- allocator, return^ <- s
 core:strings.replace                      return <- allocator, return <- s
