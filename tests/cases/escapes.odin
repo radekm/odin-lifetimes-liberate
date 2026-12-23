@@ -170,3 +170,23 @@ static_storage :: proc() {
 	defer virtual.arena_destroy(&arena)
 	kept = make_node("x", virtual.arena_allocator(&arena)) // ERROR
 }
+
+thread_local_storage :: proc() -> ^int {
+	@(thread_local) kept: ^Node
+	@(thread_local) number: int
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	kept = make_node("x", virtual.arena_allocator(&arena)) // ERROR
+	return &number
+}
+
+// Initial values are constant, so they aren't on the stack.
+static_literals :: proc(first: bool) -> []int {
+	@(static) numbers := []int{1, 2}
+	@(thread_local) others := []int{3, 4}
+	if first {
+		return numbers
+	}
+	others = []int{5, 6} // ERROR
+	return others
+}

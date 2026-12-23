@@ -832,7 +832,7 @@ declare :: proc(c: ^Checker, entity: ^tool_format.Entity) -> int {
 		return OUTSIDE
 	}
 	for attribute in entity.attributes {
-		if attribute.name == "static" {
+		if attribute.name == "static" || attribute.name == "thread_local" {
 			return OUTSIDE
 		}
 	}
@@ -2090,8 +2090,8 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		}
 		values := eval_list(c, n.values, types)
 		for id, i in ids {
-			if id < 0 {
-				continue // `_`
+			if id < 0 || id == OUTSIDE {
+				continue // `_` or a static variable, its initial value is constant
 			}
 			place: Set
 			add(&place, {{var = id}})
