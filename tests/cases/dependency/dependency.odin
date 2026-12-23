@@ -62,3 +62,29 @@ keeps_local_indirectly :: proc() {
 annotated :: proc() {
 	keeps_local()
 }
+
+// Types of the same names are in `names.odin`.
+Reader :: struct {
+	node: ^Node,
+}
+
+Wrapper :: struct {
+	node: ^Node,
+}
+
+Choice :: struct #raw_union {
+	left:  ^Node,
+	right: ^Node,
+}
+
+get_node :: proc(reader: ^Reader) -> ^Node {
+	return reader.node
+}
+
+get_wrapped :: proc(wrapper: ^Wrapper) -> ^Node {
+	return wrapper.node
+}
+
+set_wrapped :: proc(wrapper: ^Wrapper, node: ^Node) {
+	wrapper.node = node
+}

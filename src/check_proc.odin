@@ -1022,14 +1022,27 @@ place_of :: proc(c: ^Checker, e: ^ast.Expr) -> (place: Set) {
 		}
 		is_direct := false
 		if entity != nil && entity.file >= 0 {
-			// The type's definition isn't exported when its name isn't used, so it's not known which fields overlap.
+			// The type's definition isn't known when its name isn't used or is ambiguous.
 			// But it's known where the field is declared.
 			if file := load_file(c.p, c.p.semantics.files[entity.file]); file != nil {
 				short_name := type_name[strings.last_index_byte(type_name, '.') + 1:]
 				for decl in file.decls {
 					value_decl := decl.derived_stmt.(^ast.Value_Decl) or_continue
-					if value_decl.pos.offset <= entity.offset && entity.offset < value_decl.end.offset {
-						is_direct = source_text(file, value_decl.names[0]) == short_name
+					if entity.offset < value_decl.pos.offset || value_decl.end.offset <= entity.offset ||
+					   source_text(file, value_decl.names[0]) != short_name || len(value_decl.values) != 1 {
+						continue
+					}
+					is_direct = true
+					struct_type := value_decl.values[0].derived_expr.(^ast.Struct_Type) or_continue
+					// The value may also be another structure of the same name which contains this one by `using`.
+					is_exact := !struct_type.is_raw_union
+					for &other in c.p.semantics.entities {
+						if is_exact && other.kind == .Type && other.name == short_name {
+							is_exact = len(declared_using_fields(c.p, &other)) == 0
+						}
+					}
+					if is_exact {
+						return field_of(c, place, n.field.name)
 					}
 				}
 			}

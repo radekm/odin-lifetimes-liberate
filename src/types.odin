@@ -1,6 +1,7 @@
 package liberate
 
 import "core:odin/ast"
+import tool_format "core:odin/tool-format"
 import "core:strings"
 
 // Types are handled as text, the way `-export-semantics` writes them. An empty string is an unknown type.
@@ -149,7 +150,15 @@ using_fields :: proc(p: ^Program, type: string) -> []Struct_Field {
 	}
 	name = name[strings.last_index_byte(name, '.') + 1:]
 	entity := p.pkg.type_decls[name]
-	if entity == nil || entity.file < 0 || p.pkg.types[name] == "" {
+	if entity == nil || p.pkg.types[name] == "" {
+		return nil
+	}
+	return declared_using_fields(p, entity)
+}
+
+// Like `using_fields` for the declaration of the type.
+declared_using_fields :: proc(p: ^Program, entity: ^tool_format.Entity) -> []Struct_Field {
+	if entity.file < 0 {
 		return nil
 	}
 	file := load_file(p, p.semantics.files[entity.file])
