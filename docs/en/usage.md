@@ -63,7 +63,17 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
   block. Older temporary memory isn't affected, neither is that of callers. When another allocator used under the guard
   can be the same arena and isn't excluded by `ignore = allocator == context.temp_allocator`, the call which passes both
   is unverified.
-- A pointer can't be stored where it would outlive its target. This rule is stricter than the paper.
+- A pointer can't be stored where it would outlive its target, unless it's always replaced before the target is released.
+  It works for a whole field `p.f` of a structure passed as the parameter `p`:
+
+  ```odin
+  prev := p.f
+  defer p.f = prev // or `p.f = prev` later, with no `return`, `or_return`, `break` or `continue` in between
+  p.f = &local
+  ```
+
+  Meanwhile the pointer is visible to all code, including called procedures, so an error is reported where it could be
+  copied somewhere else. Calls which could pass it to code which isn't understood are unverified.
 
 ## Limitations
 

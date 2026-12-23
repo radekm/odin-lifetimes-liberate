@@ -61,7 +61,17 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Po `runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()` se nová paměť z `context.temp_allocator` uvolní na konci bloku. Starší
   dočasné paměti se to netýká, ani té od volajících. Když jiný alokátor použitý pod guardem může být stejná aréna
   a není vyloučený pomocí `ignore = allocator == context.temp_allocator`, je neověřené volání, které oba předává.
-- Ukazatel nejde uložit tam, kde by přežil svůj cíl. Toto pravidlo je přísnější než v článku.
+- Ukazatel nejde uložit tam, kde by přežil svůj cíl, ledaže ho před uvolněním cíle vždy něco přepíše. Funguje to pro celé
+  pole `p.f` struktury předané jako parametr `p`:
+
+  ```odin
+  prev := p.f
+  defer p.f = prev // nebo později `p.f = prev`, když mezi tím není `return`, `or_return`, `break` ani `continue`
+  p.f = &local
+  ```
+
+  Mezitím ukazatel vidí všechen kód včetně volaných procedur, takže se chyba hlásí tam, kde by se mohl zkopírovat jinam.
+  Volání, která by ho mohla předat kódu, kterému nástroj nerozumí, jsou neověřená.
 
 ## Omezení
 
