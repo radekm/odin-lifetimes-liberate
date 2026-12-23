@@ -25,6 +25,13 @@ nested_fields :: proc() -> (item: Item) {
 	a := virtual.arena_allocator(&arena)
 	defer free_all(a)
 	item.inner.values[1] = new(int, a) // ERROR
+	return
+}
+
+copied_fields :: proc() -> (item: Item) {
+	arena: virtual.Arena
+	a := virtual.arena_allocator(&arena)
+	defer free_all(a)
 	local: Item
 	local.inner.values[1] = new(int, a)
 	item = local // ERROR
