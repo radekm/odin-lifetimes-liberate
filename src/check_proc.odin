@@ -68,13 +68,27 @@ Free :: struct {
 
 // `return`, `break` and others.
 Exit :: struct {
+	block:    int,
+	pos:      tokenizer.Pos,
+	replaces: int, // the named result which it sets, `ALL_RESULTS` or 0 for none
+}
+
+ALL_RESULTS :: -1
+
+// A statement which sets a variable, `x = ...` or `return ...`.
+Replacement :: struct {
+	var:   int, // `ALL_RESULTS` for `return`
 	block: int,
 	pos:   tokenizer.Pos,
+	end:   int, // offset where the statement ends
 }
 
 Block :: struct {
 	parent: int,
+	start:  int, // offset
 	end:    tokenizer.Pos,
+	cond:   ^ast.Expr, // of `if`, nil for other blocks
+	body:   int, // offset of the block executed when `cond` is true
 	ctx:    int, // index of the variable for the current `context`
 }
 
@@ -101,6 +115,8 @@ Checker :: struct {
 	results:      []Set, // everything returned
 	escapes:      Set, // everything stored to `OUTSIDE`
 	exits:        [dynamic]Exit,
+	replacements: [dynamic]Replacement,
+	last_result:  int, // index of the variable, 0 when results have no names
 	block:        int, // the current one
 	deferred:     ^ast.Defer_Stmt, // the outermost one being walked
 	defer_block:  int,
@@ -172,6 +188,7 @@ check_proc :: proc(p: ^Program, procedure: ^Procedure) {
 		}
 		c.result_types = types[:]
 		c.results = make([]Set, len(types))
+		c.last_result = named_results[len(named_results) - 1] if len(named_results) > 0 else 0
 	}
 
 	c.blocks[BODY_BLOCK].ctx = context_id
@@ -717,7 +734,9 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
 		if ends == "" && !from_caller && survives(c, holder, c.vars[value.var].death, pos) {
 			ends, line = "goes out of scope", c.blocks[c.vars[value.var].death].end.line
 		}
-		if ends == "" {
+		is_named_result := !returned && holder.var != OUTSIDE && c.vars[holder.var].source == "" &&
+		                   c.vars[holder.var].block == OUTSIDE_BLOCK
+		if ends == "" || is_named_result && is_replaced(c, holder.var, pos.offset) {
 			add(&good, {value})
 			continue
 		}
@@ -733,6 +752,77 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
 		}
 	}
 	return
+}
+
+// Whether the value stored to the named result `var` at `offset` in the current block is always replaced before it could
+// be returned.
+is_replaced :: proc(c: ^Checker, var, offset: int) -> bool {
+	contains :: proc(c: ^Checker, outer, inner: int) -> bool {
+		for b := inner; b >= 0; b = c.blocks[b].parent {
+			if b == outer {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Whether `e` is true only when the variable contains no pointers.
+	implies_empty :: proc(c: ^Checker, e: ^ast.Expr, var: int) -> bool {
+		binary := ast.unparen_expr(e).derived_expr.(^ast.Binary_Expr) or_return
+		if binary.op.kind == .Cmp_Or {
+			return implies_empty(c, binary.left, var) && implies_empty(c, binary.right, var)
+		}
+		ident := binary.left.derived_expr.(^ast.Ident) or_return
+		entity := find_entity(c, ident.pos.offset)
+		if binary.op.kind != .Cmp_Eq || entity == nil || entity.offset not_in c.var_ids ||
+		   c.var_ids[entity.offset] != var {
+			return false
+		}
+		if selector, ok := binary.right.derived_expr.(^ast.Selector_Expr); ok {
+			// Strings are the only constants with pointers. The variable may have the same text at a different place.
+			constant := find_entity(c, selector.field.pos.offset)
+			return constant != nil && constant.kind == .Constant && !strings.has_prefix(constant.value, "\"")
+		}
+		value := source_text(c.file, binary.right)
+		return value == "nil" || value == `""`
+	}
+
+	if c.deferred != nil {
+		return false
+	}
+	replacement: ^Replacement // the first one which can't be skipped by leaving a nested block
+	for &candidate in c.replacements {
+		if (candidate.var == var || candidate.var == ALL_RESULTS) && candidate.pos.offset > offset &&
+		   contains(c, candidate.block, c.block) && (replacement == nil || candidate.end < replacement.end) {
+			replacement = &candidate
+		}
+	}
+	if replacement == nil {
+		return false
+	}
+	// Blocks which end before the replacement may be loops, so everything in them can follow.
+	start := offset
+	for b := c.block; b != replacement.block; b = c.blocks[b].parent {
+		start = c.blocks[b].start
+	}
+	next_exit: for exit in c.exits {
+		if exit.pos.offset < start || replacement.end <= exit.pos.offset ||
+		   exit.replaces == var || exit.replaces == ALL_RESULTS {
+			continue
+		}
+		inner := exit.block
+		for b := c.blocks[inner].parent; b >= 0; b = c.blocks[b].parent {
+			// The condition must be evaluated after the value is stored.
+			block := c.blocks[b]
+			if block.cond != nil && c.blocks[inner].start == block.body &&
+			   (block.cond.pos.offset > offset || !contains(c, b, c.block)) && implies_empty(c, block.cond, var) {
+				continue next_exit
+			}
+			inner = b
+		}
+		return false
+	}
+	return true
 }
 
 // Like `check_lifetimes`, but reports nothing.
@@ -874,7 +964,7 @@ enter_block :: proc(c: ^Checker, node: ^ast.Node) -> (previous: int) {
 	if !found {
 		id = len(c.blocks)
 		c.block_ids[node] = id
-		append(&c.blocks, Block{parent = c.block, end = node.end})
+		append(&c.blocks, Block{parent = c.block, start = node.pos.offset, end = node.end})
 	}
 	c.blocks[id].ctx = c.blocks[c.block].ctx
 	c.block = id
@@ -1367,7 +1457,7 @@ eval_multi :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> []Set {
 			return nil
 		}
 		last := len(results) - 1
-		add_exit(c, e.pos)
+		add_exit(c, e.pos, c.last_result if returns else 0)
 		if returns && len(c.result_types) > 0 {
 			type := c.result_types[len(c.result_types) - 1]
 			if has_pointers(c.p, type) {
@@ -1401,13 +1491,23 @@ eval_multi :: proc(c: ^Checker, e: ^ast.Expr, expected := "") -> []Set {
 	return results
 }
 
-add_exit :: proc(c: ^Checker, pos: tokenizer.Pos) {
+add_exit :: proc(c: ^Checker, pos: tokenizer.Pos, replaces := 0) {
 	for exit in c.exits {
 		if exit.pos.offset == pos.offset {
 			return
 		}
 	}
-	append(&c.exits, Exit{c.block, pos})
+	append(&c.exits, Exit{c.block, pos, replaces})
+	c.changed = true
+}
+
+add_replacement :: proc(c: ^Checker, var: int, stmt: ^ast.Stmt) {
+	for replacement in c.replacements {
+		if replacement.pos.offset == stmt.pos.offset && replacement.var == var {
+			return
+		}
+	}
+	append(&c.replacements, Replacement{var, c.block, stmt.pos, stmt.end.offset})
 	c.changed = true
 }
 
@@ -2145,11 +2245,17 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 					continue
 				}
 			}
-			assign(c, place_of(c, lhs), types[i], values[i], value, lhs.pos)
+			place := place_of(c, lhs)
+			if _, is_ident := lhs.derived_expr.(^ast.Ident); is_ident && n.op.kind == .Eq && len(place) == 1 &&
+			   c.deferred == nil {
+				add_replacement(c, place[0].var, n)
+			}
+			assign(c, place, types[i], values[i], value, lhs.pos)
 		}
 
 	case ^ast.If_Stmt:
 		previous := enter_block(c, n)
+		c.blocks[c.block].cond, c.blocks[c.block].body = n.cond, n.body.pos.offset
 		walk_stmt(c, n.init)
 		eval(c, n.cond)
 		walk_stmt(c, n.body)
@@ -2172,11 +2278,13 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		}
 
 	case ^ast.Return_Stmt:
-		add_exit(c, n.pos)
-		values := eval_list(c, n.results, c.result_types)
 		if len(n.results) == 0 {
+			add_exit(c, n.pos)
 			return // named results are checked when they are assigned
 		}
+		add_exit(c, n.pos, ALL_RESULTS)
+		add_replacement(c, ALL_RESULTS, n)
+		values := eval_list(c, n.results, c.result_types)
 		for value, i in values {
 			if has_pointers(c.p, c.result_types[i]) {
 				pos := n.results[i].pos if len(n.results) == len(values) else n.pos
@@ -2207,7 +2315,11 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		walk_stmt(c, n.init)
 		eval(c, n.cond)
 		walk_stmt(c, n.body)
-		walk_stmt(c, n.post)
+		if n.post != nil {
+			loop := enter_block(c, n.post) // it's skipped when the loop doesn't run
+			walk_stmt(c, n.post)
+			c.block = loop
+		}
 		c.block = previous
 
 	case ^ast.Range_Stmt, ^ast.Inline_Range_Stmt:
