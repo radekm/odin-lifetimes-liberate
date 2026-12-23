@@ -75,6 +75,7 @@ core:mem.arena_free_all                   free a
 core:mem.dynamic_arena_allocator          return <- a
 core:mem.dynamic_arena_init               arena^ <- block_allocator, arena^ <- array_allocator
 core:mem.dynamic_arena_free_all           free a
+core:mem.dynamic_arena_reset              free a
 core:mem.dynamic_arena_destroy            free a
 
 # core:mem/virtual

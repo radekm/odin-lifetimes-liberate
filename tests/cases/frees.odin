@@ -306,3 +306,21 @@ default_allocator :: proc(allocator := context.allocator) {
 calls_default :: proc() {
 	default_allocator()
 }
+
+used_after_reset :: proc() -> int {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	n := new(int, mem.dynamic_arena_allocator(&arena))
+	defer mem.dynamic_arena_destroy(&arena)
+	mem.dynamic_arena_reset(&arena)
+	return n^ // ERROR
+}
+
+reset_in_the_middle :: proc() {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	n := new(int, mem.dynamic_arena_allocator(&arena))
+	mem.dynamic_arena_reset(&arena) // UNVERIFIED
+	fmt.println(n)
+}
