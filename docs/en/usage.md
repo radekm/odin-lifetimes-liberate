@@ -43,6 +43,11 @@ Exit codes are 0 (nothing found), 1 (errors), 2 (only unverified code) and 3 (th
 - An arena is freed at the end of the block with `defer free_all(a)`, or with `free_all(a)` as the last statement. Only
   `return` and other calls which free arenas may follow. Local variables end with their block too.
 - When `return` follows in a nested block, the arena is freed at the end of the procedure.
+- A pointer stored to a named result is considered returned, unless the result is set again before it can be returned:
+  by a later `x = ...` or `return` with values which isn't in a more nested block. A `return` without values, `or_return`
+  or `break` between them can return the old value, except in the body of `if x == nil`, `if x == ""` and similar
+  conditions which mean that there's no pointer in it.
+- Variables with `@(static)` and `@(thread_local)` outlive all arenas of the procedure.
 - An [annotation](annotations.md) is inferred for each procedure of the checked package and for procedures it calls in
   other packages: where its parameters flow and which of them it frees. Its callers use it like a written one.
   Recursive procedures are repeated until nothing changes.
