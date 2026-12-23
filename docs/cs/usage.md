@@ -43,6 +43,11 @@ Návratové kódy jsou 0 (nic nenalezeno), 1 (chyby), 2 (jen neověřený kód) 
 - Aréna se uvolní na konci bloku, ve kterém je `defer free_all(a)`, nebo `free_all(a)` jako poslední příkaz. Za ním smí
   být jen `return` a další volání, která uvolňují arény. S blokem končí i lokální proměnné.
 - Když ve vnořeném bloku následuje `return`, aréna se uvolní na konci procedury.
+- Ukazatel uložený do pojmenovaného výsledku se považuje za vrácený, pokud se výsledek nenastaví znovu dřív, než se může
+  vrátit: pozdějším `x = ...` nebo `return` s hodnotami, které nejsou ve vnořenějším bloku. `return` bez hodnot,
+  `or_return` nebo `break` mezi nimi můžou vrátit starou hodnotu, kromě těla `if x == nil`, `if x == ""` a podobných
+  podmínek, které znamenají, že v ní žádný ukazatel není.
+- Proměnné s `@(static)` a `@(thread_local)` přežijí všechny arény procedury.
 - Pro každou proceduru kontrolovaného balíčku a každou, kterou volá v jiných balíčcích, se odvodí
   [anotace](annotations.md): kam tečou její parametry a které z nich uvolní. Volající ji použijí stejně jako napsanou.
   Rekurzivní procedury se opakují, dokud se něco mění.
