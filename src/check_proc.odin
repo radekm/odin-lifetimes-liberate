@@ -44,6 +44,8 @@ Var :: struct {
 	block:             int, // the variable must not point to memory released at the end of blocks inside of this one
 	death:             int, // the block whose end releases memory of the variable
 	reach:             Set, // pointers stored in its memory
+	temporary:         [dynamic]Temporary, // pointers which are always replaced, they aren't in `reach`
+	arenas:            [dynamic]string, // fields with memory of allocators, empty for the whole variable
 	source:            Path, // how the caller gets a pointer to this memory, empty for variables of this procedure
 	contents:          Path, // how the caller gets what was in this memory from the beginning, empty when nothing
 	is_mixed:          bool, // accessed as different types, so its fields can't be distinguished
@@ -53,6 +55,13 @@ Var :: struct {
 	frees:             [dynamic]Free,
 	guarded:           Set, // for memory allocated under a guard, what the guarded allocator reached before
 	excluded:          Set, // the guard is ignored when the guarded allocator is one of these
+}
+
+// A pointer which only statements starting at offsets from `start` to `end` can find in memory.
+Temporary :: struct {
+	ref:   Ref,
+	start: int,
+	end:   int,
 }
 
 Free :: struct {
@@ -75,12 +84,15 @@ Exit :: struct {
 
 ALL_RESULTS :: -1
 
-// A statement which sets a variable, `x = ...` or `return ...`.
+// A statement which sets a variable or a field of a structure passed by pointer: `x = ...`, `p.f = ...` or
+// `return ...`.
 Replacement :: struct {
-	var:   int, // `ALL_RESULTS` for `return`
-	block: int,
-	pos:   tokenizer.Pos,
-	end:   int, // offset where the statement ends
+	var:      int, // `ALL_RESULTS` for `return`
+	field:    string, // empty for the whole variable
+	block:    int,
+	pos:      tokenizer.Pos, // of the `defer` or the statement
+	end:      int, // offset where the statement ends
+	deferred: bool, // only fields
 }
 
 Block :: struct {
@@ -117,9 +129,13 @@ Checker :: struct {
 	exits:        [dynamic]Exit,
 	replacements: [dynamic]Replacement,
 	last_result:  int, // index of the variable, 0 when results have no names
+	knows_exits:  bool, // `exits`, `replacements` and `Var.frees` are complete
+	has_replaced: bool, // some stored pointers are always replaced
 	block:        int, // the current one
+	offset:       int, // of the current statement
 	deferred:     ^ast.Defer_Stmt, // the outermost one being walked
 	defer_block:  int,
+	defer_stmts:  []^ast.Stmt, // which are always executed by `deferred`
 	tail:         []^ast.Stmt, // calls and `return` ending the current block or `deferred`, only they can release arenas
 	freeing:      map[^ast.Call_Expr]bool, // calls which release an arena
 	is_unchecked: bool, // already reported
@@ -204,19 +220,34 @@ check_proc :: proc(p: ^Program, procedure: ^Procedure) {
 	for {
 		c.changed = false
 		walk_body(c)
-		if !c.changed {
+		if c.changed {
+			continue
+		}
+		if c.knows_exits || !c.has_replaced {
 			break
 		}
+		// Start again without pointers which are always replaced.
+		c.knows_exits = true
+		for &var in c.vars[context_id + 1:] {
+			var.reach = nil
+		}
+		for &result in c.results {
+			result = nil
+		}
+		c.escapes = nil
 	}
 	c.phase = .Report
 	walk_body(c)
 
 	summary := &procedure.summary
-	summarize_flows :: proc(c: ^Checker, dst: Path, values: Set) {
+	summarize_flows :: proc(c: ^Checker, dst: Path, values: Set, is_temporary := false) {
 		for value in values {
 			if src := source_of(c, value); src != "" {
 				full_dst := make_path(c, string(dst), ".", value.field) if value.field != "" else dst
-				extend_summary(c, &c.procedure.summary.flows, Flow{full_dst, src})
+				if full_dst == src && strings.count(string(src), "^") == 1 {
+					continue // the caller would add pointers which are there only during the call
+				}
+				extend_summary(c, &c.procedure.summary.flows, Flow{full_dst, src, is_temporary})
 			}
 		}
 	}
@@ -225,6 +256,9 @@ check_proc :: proc(p: ^Program, procedure: ^Procedure) {
 			continue
 		}
 		summarize_flows(c, make_path(c, string(var.source), "^"), c.escapes if id == OUTSIDE else var.reach)
+		for item in var.temporary {
+			summarize_flows(c, make_path(c, string(var.source), "^"), one(item.ref), is_temporary = true)
+		}
 		for free in var.frees {
 			sure := free.sure && free.from == BODY_BLOCK
 			for exit in c.exits {
@@ -296,6 +330,9 @@ change_context :: proc(c: ^Checker, node: ^ast.Node, field: string, values: Set,
 check_guards :: proc(c: ^Checker, values: Set) -> (result: Set) {
 	temps := load_context(c, "temp_allocator")
 	next_value: for value in values {
+		if var := &c.vars[value.var]; !slice.contains(var.arenas[:], value.target) {
+			append(&var.arenas, value.target)
+		}
 		for temp in temps {
 			guard := c.vars[temp.var]
 			for old in guard.guarded {
@@ -340,6 +377,11 @@ extend_summary :: proc(c: ^Checker, items: ^[dynamic]$T, item: T) {
 		} else {
 			if old == item {
 				return
+			}
+			when T == Flow {
+				if old == (Flow{item.dst, item.src, false}) {
+					return
+				}
 			}
 		}
 	}
@@ -391,10 +433,34 @@ unverified :: proc(c: ^Checker, values: Set, pos: tokenizer.Pos, format: string,
 		return
 	}
 	text := fmt.aprintf(format, ..args)
-	if is_local(c, values) {
+	all_values := add_temporary(c, values)
+	if is_local(c, all_values) {
 		report(c, .Unverified, pos, "%s", text)
 	}
-	pass_unverified(c, values, pos, text)
+	pass_unverified(c, all_values, pos, text)
+}
+
+// `values` and temporary pointers which can be reached through them now.
+add_temporary :: proc(c: ^Checker, values: Set) -> (result: Set) {
+	add(&result, values[:])
+	is_any := false
+	for var in c.vars {
+		for item in var.temporary {
+			is_any ||= item.start <= c.offset && c.offset <= item.end
+		}
+	}
+	if !is_any {
+		return
+	}
+	reached, _ := follow(c, values, "*")
+	for value in reached {
+		for item in c.vars[value.var].temporary {
+			if item.start <= c.offset && c.offset <= item.end {
+				add(&result, {item.ref})
+			}
+		}
+	}
+	return
 }
 
 pass_unverified :: proc(c: ^Checker, values: Set, pos: tokenizer.Pos, text: string) {
@@ -463,7 +529,17 @@ load :: proc(c: ^Checker, places: Set) -> (values: Set) {
 	for place in places {
 		var := c.vars[place.var]
 		field := "" if var.is_mixed else place.target
-		for value in var.reach {
+		for i in 0 ..< len(var.reach) + len(var.temporary) {
+			value: Ref
+			if i < len(var.reach) {
+				value = var.reach[i]
+			} else {
+				item := var.temporary[i - len(var.reach)]
+				if c.offset < item.start || item.end < c.offset {
+					continue
+				}
+				value = item.ref
+			}
 			if place.var == OUTSIDE {
 				add(&values, {{"", OUTSIDE, place.target}})
 			} else if field == "" && !var.is_mixed {
@@ -624,10 +700,44 @@ is_allocator :: proc(type: string) -> bool {
 	return type == "Allocator" || strings.has_suffix(type, ".Allocator")
 }
 
-// Checks that `values` of `type` can be stored to `places` and records it.
-store :: proc(c: ^Checker, places, values: Set, type: string, pos: tokenizer.Pos) {
+// Checks that `values` of `type` can be stored to `places` and records it. They are temporary when the called procedure
+// replaces them.
+store :: proc(c: ^Checker, places, values: Set, type: string, pos: tokenizer.Pos, is_temporary := false) {
 	for place in places {
 		var := &c.vars[place.var]
+		values := values
+		start, end, block, is_replaced := c.offset, c.offset, c.block, is_temporary && place.var != OUTSIDE
+		// Memory of an arena is the same variable as the arena, so it's not known which object is replaced.
+		if !is_replaced && place.target != "" && var.source != "" && !slice.contains(var.arenas[:], "") &&
+		   !slice.contains(var.arenas[:], place.target) {
+			start, end, block, is_replaced = find_replacement(c, place.var, place.target, c.offset)
+			c.has_replaced ||= is_replaced
+			is_replaced &&= c.knows_exits
+		}
+		if is_replaced {
+			rest: Set
+			for value in values {
+				is_released := value.var == OUTSIDE // it's not known when
+				if !is_temporary {
+					target := c.vars[value.var]
+					is_released ||= target.source == "" && !is_inside(c, block, target.death)
+					for free in target.frees {
+						is_released ||= !is_inside(c, block, free.block)
+					}
+				}
+				if is_released {
+					append(&rest, value)
+					continue
+				}
+				field := "" if var.is_mixed else place.target if place.target != "" else value.field
+				item := Temporary{{field, value.var, value.target}, start, end}
+				if !slice.contains(var.temporary[:], item) {
+					append(&var.temporary, item)
+					c.changed = true
+				}
+			}
+			values = rest
+		}
 		if c.phase == .Flow && place.var != OUTSIDE {
 			// Most stores bring nothing new when the procedure is walked again.
 			known := 0
@@ -736,7 +846,12 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
 		}
 		is_named_result := !returned && holder.var != OUTSIDE && c.vars[holder.var].source == "" &&
 		                   c.vars[holder.var].block == OUTSIDE_BLOCK
-		if ends == "" || is_named_result && is_replaced(c, holder.var, pos.offset) {
+		if ends != "" && is_named_result {
+			if _, _, _, is_replaced := find_replacement(c, holder.var, "", pos.offset); is_replaced {
+				ends = ""
+			}
+		}
+		if ends == "" {
 			add(&good, {value})
 			continue
 		}
@@ -754,18 +869,19 @@ check_lifetimes :: proc(c: ^Checker, holder: Ref, type: string, values: Set, pos
 	return
 }
 
-// Whether the value stored to the named result `var` at `offset` in the current block is always replaced before it could
-// be returned.
-is_replaced :: proc(c: ^Checker, var, offset: int) -> bool {
-	contains :: proc(c: ^Checker, outer, inner: int) -> bool {
-		for b := inner; b >= 0; b = c.blocks[b].parent {
-			if b == outer {
-				return true
-			}
+is_inside :: proc(c: ^Checker, inner, outer: int) -> bool {
+	for b := inner; b >= 0; b = c.blocks[b].parent {
+		if b == outer {
+			return true
 		}
-		return false
 	}
+	return false
+}
 
+// Finds what always replaces the value stored at `offset` in the current block to the named result `var`, or to `field`
+// of `var` when it isn't empty. Only statements from `start` to `end` can see the value, `block` is the one with
+// the replacement.
+find_replacement :: proc(c: ^Checker, var: int, field: string, offset: int) -> (start, end, block: int, ok: bool) {
 	// Whether `e` is true only when the variable contains no pointers.
 	implies_empty :: proc(c: ^Checker, e: ^ast.Expr, var: int) -> bool {
 		binary := ast.unparen_expr(e).derived_expr.(^ast.Binary_Expr) or_return
@@ -788,26 +904,34 @@ is_replaced :: proc(c: ^Checker, var, offset: int) -> bool {
 	}
 
 	if c.deferred != nil {
-		return false
+		return
 	}
 	replacement: ^Replacement // the first one which can't be skipped by leaving a nested block
 	for &candidate in c.replacements {
-		if (candidate.var == var || candidate.var == ALL_RESULTS) && candidate.pos.offset > offset &&
-		   contains(c, candidate.block, c.block) && (replacement == nil || candidate.end < replacement.end) {
+		if !(candidate.var == var && candidate.field == field || field == "" && candidate.var == ALL_RESULTS) ||
+		   !is_inside(c, c.block, candidate.block) {
+			continue
+		}
+		if candidate.deferred {
+			if candidate.pos.offset < offset {
+				// It can't be skipped. What is deferred sooner runs later.
+				return candidate.pos.offset, c.blocks[candidate.block].end.offset, candidate.block, true
+			}
+		} else if candidate.pos.offset > offset && (replacement == nil || candidate.end < replacement.end) {
 			replacement = &candidate
 		}
 	}
 	if replacement == nil {
-		return false
+		return
 	}
 	// Blocks which end before the replacement may be loops, so everything in them can follow.
-	start := offset
+	start = offset
 	for b := c.block; b != replacement.block; b = c.blocks[b].parent {
 		start = c.blocks[b].start
 	}
 	next_exit: for exit in c.exits {
 		if exit.pos.offset < start || replacement.end <= exit.pos.offset ||
-		   exit.replaces == var || exit.replaces == ALL_RESULTS {
+		   field == "" && (exit.replaces == var || exit.replaces == ALL_RESULTS) {
 			continue
 		}
 		inner := exit.block
@@ -815,14 +939,14 @@ is_replaced :: proc(c: ^Checker, var, offset: int) -> bool {
 			// The condition must be evaluated after the value is stored.
 			block := c.blocks[b]
 			if block.cond != nil && c.blocks[inner].start == block.body &&
-			   (block.cond.pos.offset > offset || !contains(c, b, c.block)) && implies_empty(c, block.cond, var) {
+			   (block.cond.pos.offset > offset || !is_inside(c, c.block, b)) && implies_empty(c, block.cond, var) {
 				continue next_exit
 			}
 			inner = b
 		}
-		return false
+		return 0, 0, 0, false
 	}
-	return true
+	return start, replacement.end, replacement.block, true
 }
 
 // Like `check_lifetimes`, but reports nothing.
@@ -1501,13 +1625,17 @@ add_exit :: proc(c: ^Checker, pos: tokenizer.Pos, replaces := 0) {
 	c.changed = true
 }
 
-add_replacement :: proc(c: ^Checker, var: int, stmt: ^ast.Stmt) {
+add_replacement :: proc(c: ^Checker, var: int, field: string, stmt: ^ast.Stmt) {
+	pos, block := stmt.pos, c.block
+	if c.deferred != nil {
+		pos, block = c.deferred.pos, c.defer_block
+	}
 	for replacement in c.replacements {
-		if replacement.pos.offset == stmt.pos.offset && replacement.var == var {
+		if replacement.pos.offset == pos.offset && replacement.var == var && replacement.field == field {
 			return
 		}
 	}
-	append(&c.replacements, Replacement{var, c.block, stmt.pos, stmt.end.offset})
+	append(&c.replacements, Replacement{var, field, block, pos, stmt.end.offset, c.deferred != nil})
 	c.changed = true
 }
 
@@ -1870,7 +1998,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 				dst_values, dst_places := follow(c, start, dst_operations)
 				followed[flow.dst] = {dst_values, dst_places}
 			}
-			store(c, followed[flow.dst].places, values, "", call.pos)
+			store(c, followed[flow.dst].places, values, "", call.pos, flow.is_temporary)
 		}
 	}
 
@@ -2000,6 +2128,7 @@ eval_call :: proc(c: ^Checker, call: ^ast.Call_Expr) -> (results: []Set) {
 				add(&values, {value})
 			}
 		}
+		values = add_temporary(c, values)
 		if is_local(c, values) {
 			is_reported = true
 			report(c, .Unverified, call.pos, "`%s` could not be verified, %s(%d): %s", key,
@@ -2123,6 +2252,7 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 	if stmt == nil || is_inactive(c.exported, stmt.pos.offset) {
 		return
 	}
+	c.offset = stmt.pos.offset
 
 	// Distributes results of `rhs` to `count` destinations.
 	eval_list :: proc(c: ^Checker, rhs: []^ast.Expr, types: []string) -> []Set {
@@ -2248,7 +2378,18 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 			place := place_of(c, lhs)
 			if _, is_ident := lhs.derived_expr.(^ast.Ident); is_ident && n.op.kind == .Eq && len(place) == 1 &&
 			   c.deferred == nil {
-				add_replacement(c, place[0].var, n)
+				add_replacement(c, place[0].var, "", n)
+			}
+			if selector, ok := lhs.derived_expr.(^ast.Selector_Expr); ok && n.op.kind == .Eq && len(place) == 1 &&
+			   (c.deferred == nil || slice.contains(c.defer_stmts, stmt)) {
+				// Parameters can't change, so `p.f` is always the same memory.
+				if ident, is_ident := selector.expr.derived_expr.(^ast.Ident); is_ident {
+					entity := find_entity(c, ident.pos.offset)
+					if entity != nil && entity.kind == .Parameter && place[0].target == selector.field.name &&
+					   string(c.vars[place[0].var].source) == ident.name {
+						add_replacement(c, place[0].var, selector.field.name, n)
+					}
+				}
 			}
 			assign(c, place, types[i], values[i], value, lhs.pos)
 		}
@@ -2283,7 +2424,7 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 			return // named results are checked when they are assigned
 		}
 		add_exit(c, n.pos, ALL_RESULTS)
-		add_replacement(c, ALL_RESULTS, n)
+		add_replacement(c, ALL_RESULTS, "", n)
 		values := eval_list(c, n.results, c.result_types)
 		for value, i in values {
 			if has_pointers(c.p, c.result_types[i]) {
@@ -2305,7 +2446,7 @@ walk_stmt :: proc(c: ^Checker, stmt: ^ast.Stmt) {
 		if block, ok := n.stmt.derived_stmt.(^ast.Block_Stmt); ok {
 			stmts = block.stmts
 		}
-		c.tail = find_tail(stmts)
+		c.tail, c.defer_stmts = find_tail(stmts), stmts
 		walk_stmt(c, n.stmt)
 		c.deferred = nil
 		c.tail = previous

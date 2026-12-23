@@ -32,8 +32,9 @@ split_path :: proc(path: Path) -> (name: string, operations: string, is_address:
 }
 
 Flow :: struct {
-	dst: Path,
-	src: Path,
+	dst:          Path,
+	src:          Path,
+	is_temporary: bool, // the procedure always replaces it before it returns, inferred only
 }
 
 // The arena behind `path` is released at the end of the procedure.
@@ -132,7 +133,7 @@ parse_annotations :: proc(annotations: ^map[string]Annotation, file_name, text: 
 				ok = false
 				continue
 			}
-			append(&annotation.flows, Flow{dst, src})
+			append(&annotation.flows, Flow{dst, src, false})
 		}
 		annotations[strings.clone(name)] = annotation
 	}
